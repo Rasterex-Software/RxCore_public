@@ -1,5 +1,11 @@
 Rasterex Web SDK Core release notes
 
+
+Basic version 38.2
+
+### HTML text layer now removed. All text search and selection is done using canvas only. This apply to both CAD and PDF files.
+
+
 Pro version 37.77
 
 ### Added special handling of rxml files derived from conversion of legacy xcm binary files.
