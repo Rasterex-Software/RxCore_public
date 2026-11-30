@@ -1,5 +1,19 @@
 Rasterex Web SDK Core release notes
 
+Pro version 37.78
+
+### New handling for pdf documents that has no continous page scroll.
+### Fixed an issue with callouts in annotation multi add mode. Text annotations and callouts will no longer be added continously as they need multi-mouse input handling. 
+### Area zoom problem for PDF files should now work.
+### Improved accuracy when aligning documents for compare. The magnifier fine adjustment now works correctly on high resolution (scaled) displays, and snap points found in the magnifier are kept reliably.
+### Clicking close to a snapped point in the magnifier now keeps the snapped point instead of replacing it with the mouse position.
+### The magnifier zoom is now limited relative to the page zoom, and magnifier image requests are limited to one at a time. This avoids overloading the PDF renderer at high zoom.
+### PDF snap requests are now handled one at a time, and a snap request that stops responding is released automatically.
+### Annotations now stay correctly aligned with the PDF page after pan and zoom, including on multi page documents.
+### New method RxCore.foxitPanCurrentPage(dx, dy) pans the current PDF page by a screen pixel distance.
+### Make sure to use the latest iframefoxit.js with this new version of RxCore.
+
+
 
 Basic version 38.2
 

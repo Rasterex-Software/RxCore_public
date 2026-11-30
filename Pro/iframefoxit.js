@@ -105,6 +105,20 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
     this.snapinprogress = false;
     this.nMaxScale = 10;
     this.bNonContinuousScroll = false;
+    this.enableNonContinuousCheck = false;
+    // Foxit version (2026-11-27): one iframefoxit.js for Foxit 10 and Foxit 12.
+    // v11.1+/12 lay pages out as a virtual list with Foxit's own CustomScrollWrap (scrolls its own host, own 8px
+    // overlay scrollbars); v10 scrolls the iframe window. PDFViewCtrl.VIEW_MODE_NAMES is exported by v12, not by v10
+    // (no version string is exported). PDFViewCtrl.full.js is loaded before this file (foxpage.html).
+    this.fxVirtualList = !!(window.PDFViewCtrl && window.PDFViewCtrl.VIEW_MODE_NAMES);
+    // true = window scrolling (v10 path). Auto: true on v10, false on v12.
+    this.useNativeScrollWrap = !this.fxVirtualList;
+    this.renderMode = 'offscreen'; // Foxit 12: 'transfer' or 'offscreen' (see init). Jump is not render-mode related; keep Foxit's Chrome default.
+    // Foxit 12: hold the page rect from RxCore (setPDFdim) until the initial scale is applied.
+    this.pageDimGate = true;
+    this.pageDimReady = true;
+    this.deferredPageHandoff = {};
+    this.zoomSmoothFix = this.fxVirtualList; // Foxit 12 only: stretch stale canvas during zoom re-render (see fxZoomSmoothStart)
 
     this.curpagerender = null;
 
@@ -116,6 +130,868 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
 
     let lastScrollPos = { left: 0, top: 0 };
     let lastMoveState = { x: true, y: true };
+
+    // ===== Foxit diagnostics (Foxit 12 migration) =====
+    // OFF by default in shipped builds: nothing is recorded, printed or exposed.
+    // To enable (kept for later troubleshooting): in the browser console run
+    //     localStorage.FOXIT_DIAG = '1'      and reload the page
+    // This turns on event recording (fxlog), the console helpers on the page (foxitDiagDownload(), foxitPing(),
+    // foxitViewModeInfo(), foxitLayoutDump(), ...). Add window.FOXIT_LOG_CONSOLE = true for verbose console output.
+    // Disable again with: localStorage.removeItem('FOXIT_DIAG') and reload.
+    function fxDiagEnabled() {
+        try { if (window.FOXIT_DIAG === true || window.localStorage.getItem('FOXIT_DIAG') === '1') { return true; } } catch (e) {}
+        try { return !!(window.parent && window.parent.FOXIT_DIAG === true); } catch (e) { return false; }
+    }
+    if (window.FOXIT_STARTUP_LOG === undefined) {
+        window.FOXIT_STARTUP_LOG = fxDiagEnabled();
+    }
+    var fxlogState = { t0: performance.now(), entries: [], timer: null, lastProgress: -1, rxDocCreated: false, page0Ready: false, renderCount: 0, downloadPending: false };
+
+    function fxlogReset(reason) {
+        fxlogState.t0 = performance.now();
+        fxlogState.entries = [];
+        fxlogState.lastProgress = -1;
+        fxlogState.rxDocCreated = false;
+        fxlogState.page0Ready = false;
+        fxlogState.renderCount = 0;
+        fxlogState.scrollCalls = 0;
+        fxlogState.sizeHandoffs = 0;
+        fxlog('log.reset', { reason: reason });
+    }
+
+    function fxlog(event, data) {
+        if (!window.FOXIT_STARTUP_LOG) {
+            return;
+        }
+        var t = Math.round(performance.now() - fxlogState.t0);
+        var entry = {
+            t_ms: t,
+            event: event,
+            fileOpen: foxview.fileOpen,
+            rxDocCreated: fxlogState.rxDocCreated,
+            page0Ready: fxlogState.page0Ready,
+            details: data ? JSON.stringify(data) : ''
+        };
+        fxlogState.entries.push(entry);
+        // Quiet console (2026-11-27): everything is recorded for foxitDiagDownload(); the console only shows
+        // problems and ping results. Full console output: window.FOXIT_LOG_CONSOLE = true (in this iframe or the parent).
+        var verbose = fxLogConsoleVerbose();
+        if (verbose || /error|stalled|released|rejection|ping|callback/i.test(event)) {
+            console.log('%c[FoxitStartup +' + t + 'ms] ' + event, 'color:#0a7', data || '');
+        }
+
+        if (fxlogState.timer) {
+            clearTimeout(fxlogState.timer);
+        }
+        if (verbose) {
+            fxlogState.timer = setTimeout(fxlogDump, 3000);
+        }
+    }
+
+    function fxLogConsoleVerbose() {
+        if (window.FOXIT_LOG_CONSOLE === true) { return true; }
+        try { return window.parent && window.parent.FOXIT_LOG_CONSOLE === true; } catch (e) { return false; }
+    }
+
+    function fxlogDump() {
+        fxlogState.timer = null;
+        if (!window.FOXIT_STARTUP_LOG || fxlogState.entries.length == 0) {
+            return;
+        }
+        console.log('%c[FoxitStartup] event order summary (' + fxlogState.entries.length + ' events)', 'color:#0a7;font-weight:bold');
+        console.table(fxlogState.entries);
+        fxScrollTable();
+        fxZoomTable();
+    }
+
+    // Zoom diagnostics: logs the call plus scroll position, content size, viewport and current page rect.
+    function fxlogZoom(event, data) {
+        if (!window.FOXIT_STARTUP_LOG) { return; }
+        var d = data || {};
+        try {
+            var sc = foxview.fxGetScroll();
+            var sz = foxview.fxGetScrollSize();
+            var vp = foxview.fxGetViewportSize();
+            d.scrollX = Math.round(sc.x); d.scrollY = Math.round(sc.y);
+            d.contentW = sz.width; d.contentH = sz.height;
+            d.viewW = vp.width; d.viewH = vp.height;
+            d.curpage = foxview.curpage;
+            var pr = foxview.getpageClientRect ? foxview.getpageClientRect(foxview.curpage) : null;
+            if (pr) { d.pageRect = { x: Math.round(pr.left), y: Math.round(pr.top), w: Math.round(pr.width), h: Math.round(pr.height) }; }
+        } catch (e) { d.diagError = e.message; }
+        fxlog(event, d);
+
+        // For zoom calls (not the success event), sample the layout every animation frame
+        // to catch the temporary sideways "jump".
+        if (event !== 'zoomToSuccess') {
+            fxSampleFrames(event, 40);
+        }
+    }
+
+    // Frame-by-frame layout sampler. Prints a table [FoxitJump] when done.
+    function fxSampleFrames(label, frames) {
+        if (fxlogState.sampling) { return; }
+        fxlogState.sampling = true;
+        var rows = [];
+        var t0 = performance.now();
+        var host = foxview.fxScrollHost();
+        function sample(i) {
+            var r = { f: i, t_ms: Math.round(performance.now() - t0) };
+            try {
+                var sc = foxview.fxGetScroll();
+                r.scrollX = Math.round(sc.x); r.scrollY = Math.round(sc.y);
+                if (host) { r.hostW = host.clientWidth; r.hostScrollW = host.scrollWidth; }
+                var pc = document.querySelector('.fv__pdf-page-container');
+                if (pc) {
+                    var pr = pc.getBoundingClientRect(); r.pageX = Math.round(pr.left); r.pageY = Math.round(pr.top); r.pageW = Math.round(pr.width);
+                    // Canvases inside the page: count, and for the largest one its bitmap size,
+                    // CSS size, offset inside the page and any transform (the temporary content shift).
+                    var cvs = pc.getElementsByTagName('canvas');
+                    r.canvases = cvs.length;
+                    var big = null, bigArea = -1;
+                    for (var ci = 0; ci < cvs.length; ci++) {
+                        var cr0 = cvs[ci].getBoundingClientRect();
+                        if (cr0.width * cr0.height > bigArea) { bigArea = cr0.width * cr0.height; big = cvs[ci]; }
+                    }
+                    if (big) {
+                        var cr = big.getBoundingClientRect();
+                        r.cvBitmap = big.width + 'x' + big.height;
+                        r.cvCss = Math.round(cr.width) + 'x' + Math.round(cr.height);
+                        r.cvOffX = Math.round(cr.left - pr.left);
+                        r.cvRightGap = Math.round(pr.right - cr.right);
+                        var tf = getComputedStyle(big).transform;
+                        r.cvTransform = (tf && tf !== 'none') ? tf : '';
+                        var par = big.parentElement;
+                        var ptf = par ? getComputedStyle(par).transform : 'none';
+                        r.parentTransform = (ptf && ptf !== 'none') ? ptf : '';
+                        r.parentClass = par ? String(par.className).slice(0, 40) : '';
+                    }
+                }
+                var dc = document.querySelector('.fv__pdf-doc-container');
+                if (dc) { r.docLeft = dc.style.left; r.docWidth = dc.style.width; var dr = dc.getBoundingClientRect(); r.docX = Math.round(dr.left); r.docW = Math.round(dr.width); }
+                var vb = document.querySelector('.fv__virtual-list-scrollbar--vertical');
+                r.vBarHidden = vb ? vb.classList.contains('fv__virtual-list-scrollbar--hidden') : 'n/a';
+                var hb = document.querySelector('.fv__virtual-list-scrollbar--horizontal');
+                r.hBarHidden = hb ? hb.classList.contains('fv__virtual-list-scrollbar--hidden') : 'n/a';
+                r.iframeW = window.innerWidth;
+            } catch (e) { r.err = e.message; }
+            rows.push(r);
+            if (i < frames) {
+                requestAnimationFrame(function () { sample(i + 1); });
+            } else {
+                fxlogState.sampling = false;
+                fxlogState.jumps = fxlogState.jumps || [];
+                fxlogState.jumps.push({ label: label, t_ms: Math.round(performance.now() - fxlogState.t0), rows: rows });
+                if (fxlogState.jumps.length > 20) { fxlogState.jumps.shift(); }
+                if (window.FOXIT_STARTUP_LOG && fxLogConsoleVerbose()) { // quiet console: print only in verbose mode
+                    console.log('%c[FoxitJump] ' + label + ': layout per frame (watch pageX / docX)', 'color:#c0392b;font-weight:bold');
+                    console.table(rows);
+                }
+            }
+        }
+        sample(0);
+    }
+
+    function fxZoomTable() {
+        var rows = [];
+        var zoomEvents = { zoomtopointdirect: 1, zoomToPoint: 1, zoomdirect: 1, pantopoint: 1, zoomIn: 1, zoomOut: 1, zoomToSuccess: 1 };
+        for (var i = 0; i < fxlogState.entries.length; i++) {
+            var e = fxlogState.entries[i];
+            if (!zoomEvents[e.event]) { continue; }
+            var d = {};
+            try { d = JSON.parse(e.details); } catch (err) {}
+            rows.push({
+                t_ms: e.t_ms, event: e.event,
+                factor: d.factor !== undefined ? round(d.factor, 4) : (d.newScale !== undefined ? round(d.newScale, 4) : (d.scale !== undefined ? round(d.scale, 4) : '')),
+                posX: d.position ? Math.round(d.position.x) : '', posY: d.position ? Math.round(d.position.y) : '',
+                scrollX: d.scrollX, scrollY: d.scrollY,
+                contentW: d.contentW, contentH: d.contentH, viewW: d.viewW, viewH: d.viewH,
+                pageX: d.pageRect ? d.pageRect.x : '', pageY: d.pageRect ? d.pageRect.y : '',
+                pageW: d.pageRect ? d.pageRect.w : '', pageH: d.pageRect ? d.pageRect.h : ''
+            });
+        }
+        if (rows.length > 0) {
+            console.log('%c[FoxitZoom] zoom calls (' + rows.length + ')', 'color:#a50;font-weight:bold');
+            console.table(rows);
+        }
+    }
+
+    // Compact table of scroll calls with the key numbers as separate columns.
+    function fxScrollTable() {
+        var rows = [];
+        for (var i = 0; i < fxlogState.entries.length; i++) {
+            var e = fxlogState.entries[i];
+            if (e.event != 'scrolldeltaupdate') { continue; }
+            var d = {};
+            try { d = JSON.parse(e.details); } catch (err) {}
+            rows.push({
+                t_ms: e.t_ms, n: d.n,
+                mx: d.mouse ? d.mouse.mx : '', my: d.mouse ? d.mouse.my : '',
+                beforeX: d.beforeX, reqX: d.reqX, nextFrameX: d.nextFrameX,
+                contentW: d.contentW, viewW: d.viewW,
+                beforeY: d.beforeY, reqY: d.reqY, nextFrameY: d.nextFrameY,
+                contentH: d.bodyScrollH, viewH: d.innerH
+            });
+        }
+        if (rows.length > 0) {
+            console.log('%c[FoxitScroll] scroll calls (' + rows.length + ')', 'color:#06c;font-weight:bold');
+            console.table(rows);
+        }
+    }
+
+    function fxlogListenerCount(eventName) {
+        try {
+            return foxview.pdfViewer.eventEmitter.listenerCount(eventName);
+        } catch (e) {
+            return 'n/a';
+        }
+    }
+
+    // Layout snapshot: frame stacking in the parent, view mode, page containers and canvas tiles.
+    function fxRect(el) {
+        if (!el) { return null; }
+        var r = el.getBoundingClientRect();
+        return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+    }
+
+    function foxitLayoutDump(reason) {
+        try {
+            console.log('%c[FoxitLayout] ' + (reason || 'manual') + ' (frame: ' + (window.frameElement ? window.frameElement.id : 'n/a') + ')', 'color:#a50;font-weight:bold');
+
+            // 1. All iframes in the parent, to see which one is on top.
+            var frames = [];
+            try {
+                var pframes = window.parent.document.getElementsByTagName('iframe');
+                for (var fi = 0; fi < pframes.length; fi++) {
+                    var pf = pframes[fi];
+                    var cs = window.parent.getComputedStyle(pf);
+                    var r = fxRect(pf);
+                    frames.push({ id: pf.id, isThisFrame: pf === window.frameElement, src: (pf.getAttribute('src') || '').slice(-40), x: r.x, y: r.y, w: r.w, h: r.h, display: cs.display, visibility: cs.visibility, zIndex: cs.zIndex, position: cs.position, opacity: cs.opacity });
+                }
+            } catch (e) { frames.push({ error: e.message }); }
+            console.log('[FoxitLayout] parent iframes:');
+            console.table(frames);
+
+            // 2. This frame's viewport and document.
+            var viewModeName = 'n/a';
+            try {
+                var vm = foxview.pdfViewer.getViewModeManager();
+                viewModeName = vm.getCurrentViewMode ? vm.getCurrentViewMode().getName() : (vm.currentViewMode ? vm.currentViewMode.getName() : 'unknown');
+            } catch (e) { viewModeName = 'error: ' + e.message; }
+            console.log('[FoxitLayout] viewport', { innerW: window.innerWidth, innerH: window.innerHeight, scrollW: document.body.scrollWidth, scrollH: document.body.scrollHeight, scrollX: window.scrollX, scrollY: window.scrollY, viewMode: viewModeName, nonContinuous: foxview.bNonContinuousScroll, viewerDiv: fxRect(document.getElementById(foxview.divid)) });
+
+            // 3. Page containers and tiles.
+            var pages = [];
+            var pcs = document.getElementsByClassName('fv__pdf-page-container');
+            for (var pi = 0; pi < pcs.length; pi++) {
+                var pc = pcs[pi];
+                var pr = fxRect(pc);
+                var canv = pc.getElementsByTagName('canvas');
+                var tiles = pc.getElementsByClassName('fv__tiles-canvas');
+                var c0 = canv.length > 0 ? canv[0] : null;
+                pages.push({
+                    i: pi,
+                    dataIndex: pc.getAttribute('data-index'),
+                    x: pr.x, y: pr.y, w: pr.w, h: pr.h,
+                    styleH: pc.style.height,
+                    canvases: canv.length,
+                    tileCanvases: tiles.length,
+                    canvas0: c0 ? (c0.width + 'x' + c0.height + ' css ' + Math.round(c0.getBoundingClientRect().width) + 'x' + Math.round(c0.getBoundingClientRect().height)) : '',
+                    contentContainers: pc.getElementsByClassName('fv__pdf-page-content-container').length,
+                    classes: pc.className
+                });
+            }
+            console.log('[FoxitLayout] page containers (' + pcs.length + '):');
+            console.table(pages);
+        } catch (e) {
+            console.log('[FoxitLayout] failed', e);
+        }
+    }
+
+    // ===== Foxit 12 scroll abstraction =====
+    // Foxit 12 lays pages out as a virtual list and scrolls its own scroll host element
+    // (default CustomScrollWrap -> parent element of the viewer UI), not the iframe window.
+    // All scroll position/size access should go through these helpers.
+    // foxview.useNativeScrollWrap = true restores the v10 window scrolling (does not work with v12 virtual list).
+
+    foxview.fxScrollWrap = function () {
+        try {
+            return foxview.pdfViewer ? foxview.pdfViewer.getScrollWrap() : null;
+        } catch (e) {
+            return null;
+        }
+    };
+
+    foxview.fxScrollHost = function () {
+        var sw = foxview.fxScrollWrap();
+        var host = null;
+        try { host = sw ? sw.getScrollHost() : null; } catch (e) { host = null; }
+        if (!host || host === window) {
+            return null; // window scrolling
+        }
+        return host;
+    };
+
+    // Current scroll position { x, y }
+    foxview.fxGetScroll = function () {
+        var sw = foxview.fxScrollWrap();
+        if (sw && !foxview.useNativeScrollWrap) {
+            return { x: sw.getScrollLeft() || 0, y: sw.getScrollTop() || 0 };
+        }
+        return { x: window.scrollX || window.pageXOffset || 0, y: window.scrollY || window.pageYOffset || 0 };
+    };
+
+    // Total scrollable content size { width, height }
+    // Foxit 12 virtual list: the scroll host's DOM scrollHeight only covers the pages currently rendered,
+    // not the whole document (clamping to it threw a page-2 zoom back to page 1). Use the view mode's
+    // own scroll size - the one Foxit's scrollbar uses - and fall back to the DOM value.
+    foxview.fxViewMode = function () {
+        // Foxit 12: the current view mode object (= docRender.pagesRender.viewMode) holds the virtual
+        // layout size as plain properties: scrollHeight, scrollWidth (also scrollTop, contentPageHeights).
+        // Found with foxitProbeViewMode() on 2026-11-26.
+        var vm = null;
+        try {
+            var dr = foxview.pdfViewer ? foxview.pdfViewer.getPDFDocRender() : null;
+            vm = dr && dr.getCurrentViewMode ? dr.getCurrentViewMode() : null;
+        } catch (e) {
+            vm = null;
+        }
+        var ok = !!(vm && isFinite(vm.scrollHeight) && isFinite(vm.scrollWidth) && vm.scrollHeight > 0);
+        var src = ok ? 'docRender.getCurrentViewMode().scrollHeight' : 'none';
+        if (foxview._fxViewModeSource !== src) {
+            foxview._fxViewModeSource = src;
+            var dom = foxview.fxScrollHost();
+            fxlog('viewMode.scrollSize', { source: src, vmW: ok ? vm.scrollWidth : null, vmH: ok ? vm.scrollHeight : null, domW: dom ? dom.scrollWidth : null, domH: dom ? dom.scrollHeight : null });
+        }
+        return ok ? vm : null;
+    };
+
+    foxview.fxGetScrollSize = function () {
+        if (!foxview.useNativeScrollWrap) {
+            var vm = foxview.fxViewMode();
+            if (vm) {
+                return { width: vm.scrollWidth, height: vm.scrollHeight };
+            }
+        }
+        var host = foxview.useNativeScrollWrap ? null : foxview.fxScrollHost();
+        if (host) {
+            return { width: host.scrollWidth, height: host.scrollHeight };
+        }
+        return { width: document.body.scrollWidth, height: document.body.scrollHeight };
+    };
+
+    // Visible viewport size { width, height }
+    foxview.fxGetViewportSize = function () {
+        var host = foxview.useNativeScrollWrap ? null : foxview.fxScrollHost();
+        if (host) {
+            return { width: host.clientWidth, height: host.clientHeight };
+        }
+        return { width: window.innerWidth, height: window.innerHeight };
+    };
+
+    foxview.fxScrollTo = function (x, y) {
+        var sw = foxview.fxScrollWrap();
+        if (sw && !foxview.useNativeScrollWrap) {
+            sw.scrollTo(x, y);
+        } else {
+            window.scrollTo(x, y);
+        }
+    };
+
+    foxview.fxScrollBy = function (dx, dy) {
+        var sw = foxview.fxScrollWrap();
+        if (sw && !foxview.useNativeScrollWrap) {
+            sw.scrollBy(dx, dy);
+        } else {
+            window.scrollBy(dx, dy);
+        }
+    };
+
+    // Foxit 12 startup page-dimension gate.
+    // RxCore's PDFPageObject.setPDFdim locks the page geometry (dxpdf, page size) on the FIRST
+    // setfoxitPageSize handoff that carries a page rect. Foxit 12 can render page 0 before our initial
+    // (fit) scale is applied, so RxCore locked onto the wrong geometry (zoom window wrong after a fresh
+    // load). Until the initial scale is applied, renders still hand over size/scale but without the
+    // page rect; when the gate opens the held handoff is replayed with a fresh rect.
+    foxview.fxReleasePageDimGate = function (reason) {
+        if (foxview.pageDimReady) {
+            return;
+        }
+        foxview.pageDimReady = true;
+        clearTimeout(foxview._fxPageDimTimer);
+        var held = foxview.deferredPageHandoff[foxview.curpage] || foxview.deferredPageHandoff[0];
+        foxview.deferredPageHandoff = {};
+        var rect = null;
+        if (held) {
+            try { rect = held.pageRender.getHandlerDOM().getBoundingClientRect(); } catch (e) { rect = null; }
+        }
+        fxlog('pageDim.release', {
+            reason: reason,
+            hasHeld: !!held,
+            page: held ? held.foxitpage.pageindex : null,
+            foxviewScale: round(foxview.scale, 4),
+            renderScale: held ? (function () { try { return round(held.pageRender.getScale(), 4); } catch (e) { return 'n/a'; } })() : null,
+            rect: rect ? { l: Math.round(rect.left), t: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) } : null
+        });
+        if (held && rect) {
+            held.foxitpage.pagepos = rect;
+            try { held.foxitpage.pagescale = held.pageRender.getScale(); } catch (e) {}
+            RxCore.setfoxitPageSize(held.foxitpage);
+            if (foxview.curpage == held.foxitpage.pageindex) {
+                foxview.setmarkupPosition(foxview.curpage);
+            }
+        }
+        foxview.fxRequestGeometrySync('gateRelease');
+    };
+
+    // Called from page0.info with RxCore's initial scale. The zoom itself is NOT done here:
+    // zooming while Foxit is still opening the document stopped its first render (hang, 2026-11-26).
+    // It is started from the first renderPageSuccess (fxStartInitialZoom), when the document is open.
+    foxview.fxApplyInitialScale = function (initscale) {
+        if (foxview.pageDimReady) {
+            return;
+        }
+        foxview._fxPendingInitScale = initscale;
+        // Safety net: never keep RxCore waiting for more than 3s.
+        clearTimeout(foxview._fxPageDimTimer);
+        foxview._fxPageDimTimer = setTimeout(function () { foxview.fxReleasePageDimGate('timeout'); }, 3000);
+        fxlog('pageDim.applyInitialScale', { initscale: round(initscale, 4), heldRenders: Object.keys(foxview.deferredPageHandoff).length });
+        // A render may already have arrived before page0.info.
+        if (Object.keys(foxview.deferredPageHandoff).length > 0) {
+            foxview.fxStartInitialZoom();
+        }
+    };
+
+    foxview.fxStartInitialZoom = function () {
+        if (foxview.pageDimReady || foxview._fxInitZoomStarted || foxview._fxPendingInitScale == null) {
+            return;
+        }
+        foxview._fxInitZoomStarted = true;
+        var initscale = foxview._fxPendingInitScale;
+        var held = foxview.deferredPageHandoff[foxview.curpage] || foxview.deferredPageHandoff[0];
+        var renderScale = NaN;
+        try { renderScale = held ? held.pageRender.getScale() : NaN; } catch (e) {}
+
+        var releaseAfterLayout = function (reason) {
+            // Let Foxit finish the layout before measuring the page rect.
+            requestAnimationFrame(function () {
+                requestAnimationFrame(function () {
+                    foxview.fxReleasePageDimGate(reason);
+                });
+            });
+        };
+
+        if (!(isFinite(initscale) && initscale > 0) || Math.abs(renderScale - initscale) < 0.0005) {
+            fxlog('pageDim.initialZoom', { initscale: round(initscale, 4), renderScale: round(renderScale, 4), zoom: false });
+            releaseAfterLayout('alreadyAtInitialScale');
+            return;
+        }
+
+        fxlog('pageDim.initialZoom', { initscale: round(initscale, 4), renderScale: round(renderScale, 4), zoom: true });
+        var p;
+        try { p = foxview.pdfViewer.zoomTo(initscale); } catch (e) { p = null; }
+        Promise.resolve(p).catch(function (e) {
+            fxlog('pageDim.initialZoom.error', { error: e && e.message ? e.message : String(e) });
+        }).then(function () {
+            releaseAfterLayout('initialScaleApplied');
+        });
+    };
+
+    // Foxit 12 overlay scrollbars (.fv__virtual-list-scrollbar--vertical/--horizontal, fixed 8px,
+    // class --hidden when the content fits). Returns { vBarOn, hBarOn, size }.
+    foxview.fxScrollbarInfo = function () {
+        var info = { vBarOn: false, hBarOn: false, size: 0 };
+        var root = foxview.divelement || document;
+        var vbar = root.querySelector('.fv__virtual-list-scrollbar--vertical');
+        var hbar = root.querySelector('.fv__virtual-list-scrollbar--horizontal');
+        var hiddenCls = 'fv__virtual-list-scrollbar--hidden';
+        if (vbar) {
+            info.vBarOn = !vbar.classList.contains(hiddenCls) && vbar.offsetWidth > 0;
+            info.size = vbar.offsetWidth || info.size;
+        }
+        if (hbar) {
+            info.hBarOn = !hbar.classList.contains(hiddenCls) && hbar.offsetHeight > 0;
+            info.size = info.size || hbar.offsetHeight;
+        }
+        if (!info.size && (vbar || hbar)) {
+            info.size = 8;
+        }
+        return info;
+    };
+
+    // Register our scroll handler on Foxit's scroll wrapper (replaces window.onscroll for v12).
+    // Safe to call repeatedly; registers once per scroll wrapper instance.
+    foxview.fxBindScrollListener = function (handler) {
+        var sw = foxview.fxScrollWrap();
+        if (!sw || foxview.useNativeScrollWrap || foxview._fxScrollListenerWrap === sw) {
+            return;
+        }
+        try {
+            sw.addScrollEventListener(handler);
+            foxview._fxScrollListenerWrap = sw;
+            fxlog('scrollListener.bound', { host: foxview.fxScrollHost() ? (foxview.fxScrollHost().id || foxview.fxScrollHost().className) : 'window' });
+        } catch (e) {
+            fxlog('scrollListener.error', { error: e.message });
+        }
+    };
+
+    // Diagnostic: inspect the scroll wrapper and try a 300px scroll.
+    function foxitScrollProbe() {
+        var sw = foxview.fxScrollWrap();
+        var host = foxview.fxScrollHost();
+        var info = {
+            useNativeScrollWrap: !!foxview.useNativeScrollWrap,
+            wrapClass: sw && sw.constructor ? sw.constructor.name : 'none',
+            host: host ? (host.tagName + '#' + host.id + '.' + (host.className || '').toString().split(' ').join('.')) : 'window',
+            scroll: foxview.fxGetScroll(),
+            scrollSize: foxview.fxGetScrollSize(),
+            viewport: foxview.fxGetViewportSize()
+        };
+        try {
+            var vm = foxview.pdfViewer.getViewModeManager();
+            var cur = vm.getCurrentViewMode ? vm.getCurrentViewMode() : vm.currentViewMode;
+            info.viewMode = cur && cur.getName ? cur.getName() : 'unknown';
+        } catch (e) { info.viewMode = 'error: ' + e.message; }
+        if (host) {
+            var hcs = getComputedStyle(host);
+            info.hostOverflow = hcs.overflow + ' / x:' + hcs.overflowX + ' y:' + hcs.overflowY;
+            info.hostRect = fxRect(host);
+        }
+        console.log('%c[FoxitScrollProbe] before', 'color:#06c;font-weight:bold', JSON.stringify(info));
+
+        // Foxit 12 custom scrollbar elements (virtual list scrollbar).
+        var bars = [];
+        var barEls = document.querySelectorAll('[class*="fv__virtual-list-scrollbar"]');
+        for (var bi = 0; bi < barEls.length; bi++) {
+            var be = barEls[bi];
+            var bcs = getComputedStyle(be);
+            var br = fxRect(be);
+            bars.push({ classes: be.className, x: br.x, y: br.y, w: br.w, h: br.h, display: bcs.display, visibility: bcs.visibility, opacity: bcs.opacity, zIndex: bcs.zIndex, bg: bcs.backgroundColor });
+        }
+        console.log('%c[FoxitScrollProbe] scrollbar elements (' + bars.length + ')', 'color:#06c;font-weight:bold');
+        if (bars.length > 0) {
+            console.table(bars);
+        }
+        foxview.fxScrollBy(0, 300);
+        requestAnimationFrame(function () {
+            console.log('%c[FoxitScrollProbe] after scrollBy(0,300)', 'color:#06c;font-weight:bold', JSON.stringify({ scroll: foxview.fxGetScroll(), scrollSize: foxview.fxGetScrollSize(), viewport: foxview.fxGetViewportSize() }));
+
+            // Horizontal test: native host scrollLeft vs Foxit's own view (docContainer left offset).
+            var h = foxview.fxScrollHost();
+            var beforeLeft = h ? h.scrollLeft : 'n/a';
+            foxview.fxScrollBy(300, 0);
+            requestAnimationFrame(function () {
+                var dc = document.querySelector('.fv__pdf-doc-container') || document.querySelector('[class*="view-mode"]');
+                console.log('%c[FoxitScrollProbe] after scrollBy(300,0)', 'color:#06c;font-weight:bold', JSON.stringify({
+                    scroll: foxview.fxGetScroll(),
+                    hostScrollLeftBefore: beforeLeft,
+                    hostScrollLeftAfter: h ? h.scrollLeft : 'n/a',
+                    hostScrollW: h ? h.scrollWidth : 'n/a',
+                    hostClientW: h ? h.clientWidth : 'n/a',
+                    docContainer: dc ? { classes: dc.className, styleLeft: dc.style.left, styleTop: dc.style.top, styleWidth: dc.style.width, rect: fxRect(dc) } : 'not found'
+                }));
+            });
+        });
+    }
+    // ===== Foxit 12 zoom smoothing (fixes temporary sideways "jump" during zoom) =====
+    // Foxit 12 resizes and re-centres the page container immediately on zoom, but keeps the old canvas bitmap
+    // at its old CSS size (pinned top-left) until the new render arrives (~100-150 ms). That shows as the
+    // drawing shifting left with a white strip on the right. While waiting, we scale each stale canvas with a
+    // CSS transform by (new page width / page width when the canvas was rendered), correcting its offset.
+    // foxview.zoomSmoothFix = false disables it.
+    var fxSmooth = { base: new WeakMap(), until: 0, running: false };
+
+    function fxSmoothRegisterAll() {
+        var pcs = document.getElementsByClassName('fv__pdf-page-container');
+        for (var p = 0; p < pcs.length; p++) {
+            var pc = pcs[p];
+            var pr = pc.getBoundingClientRect();
+            var cvs = pc.getElementsByTagName('canvas');
+            for (var c = 0; c < cvs.length; c++) {
+                var cv = cvs[c];
+                if (cv.dataset.fxSmooth) { cv.style.transform = ''; delete cv.dataset.fxSmooth; }
+                var cr = cv.getBoundingClientRect();
+                fxSmooth.base.set(cv, { cssW: cv.offsetWidth, pageW: pc.clientWidth, l0: cr.left - pr.left, t0: cr.top - pr.top });
+            }
+        }
+    }
+
+    function fxSmoothTick() {
+        var pcs = document.getElementsByClassName('fv__pdf-page-container');
+        for (var p = 0; p < pcs.length; p++) {
+            var pc = pcs[p];
+            var pageW = pc.clientWidth;
+            var cvs = pc.getElementsByTagName('canvas');
+            for (var c = 0; c < cvs.length; c++) {
+                var cv = cvs[c];
+                var rec = fxSmooth.base.get(cv);
+                // New canvas, or Foxit has resized it (new bitmap in place): nothing to correct.
+                if (!rec || rec.cssW !== cv.offsetWidth) {
+                    if (cv.dataset.fxSmooth) { cv.style.transform = ''; delete cv.dataset.fxSmooth; }
+                    continue;
+                }
+                if (!rec.pageW || pageW === rec.pageW) {
+                    if (cv.dataset.fxSmooth) { cv.style.transform = ''; delete cv.dataset.fxSmooth; }
+                    continue;
+                }
+                var k = pageW / rec.pageW;
+                cv.style.transformOrigin = '0 0';
+                cv.style.transform = 'translate(' + ((k - 1) * rec.l0) + 'px,' + ((k - 1) * rec.t0) + 'px) scale(' + k + ')';
+                cv.dataset.fxSmooth = '1';
+            }
+        }
+    }
+
+    function fxSmoothLoop() {
+        fxSmoothTick();
+        if (performance.now() < fxSmooth.until) {
+            requestAnimationFrame(fxSmoothLoop);
+        } else {
+            fxSmooth.running = false;
+            // Clean up any transform still applied (should not normally happen).
+            var marked = document.querySelectorAll('canvas[data-fx-smooth]');
+            for (var i = 0; i < marked.length; i++) { marked[i].style.transform = ''; delete marked[i].dataset.fxSmooth; }
+        }
+    }
+
+    foxview.fxZoomSmoothStart = function () {
+        if (foxview.zoomSmoothFix === false) { return; }
+        if (!fxSmooth.running) {
+            fxSmoothRegisterAll();
+        }
+        fxSmooth.until = performance.now() + 1500;
+        if (!fxSmooth.running) {
+            fxSmooth.running = true;
+            requestAnimationFrame(fxSmoothLoop);
+        }
+    };
+
+    // Wrap the viewer's zoom methods once so every zoom (ours or Foxit-internal via the instance) is smoothed.
+    foxview.fxInstallZoomSmoothing = function (pdfViewer) {
+        if (!pdfViewer || pdfViewer.__fxSmoothInstalled) { return; }
+        ['zoomTo', 'zoomAtPosition'].forEach(function (name) {
+            var orig = pdfViewer[name];
+            if (typeof orig !== 'function') { return; }
+            pdfViewer[name] = function () {
+                foxview.fxZoomSmoothStart();
+                return orig.apply(this, arguments);
+            };
+        });
+        pdfViewer.__fxSmoothInstalled = true;
+    };
+    // ===== end Foxit 12 zoom smoothing =====
+
+    // Saves all collected diagnostics as a JSON file (browser download), so they can be shared without copying the console.
+    function foxitDiagDownload() {
+        var info = {};
+        try {
+            info = {
+                savedAt: new Date().toISOString(),
+                frame: window.frameElement ? window.frameElement.id : 'n/a',
+                filename: foxview.filename,
+                numpages: foxview.numpages,
+                renderMode: foxview.pdfViewer && foxview.pdfViewer.config ? foxview.pdfViewer.config.renderMode : 'n/a',
+                devicePixelRatio: window.devicePixelRatio,
+                iframe: { w: window.innerWidth, h: window.innerHeight },
+                scroll: foxview.fxGetScroll(),
+                scrollSize: foxview.fxGetScrollSize(),
+                viewport: foxview.fxGetViewportSize()
+            };
+        } catch (e) { info.error = e.message; }
+        var data = { info: info, entries: fxlogState.entries, jumps: fxlogState.jumps || [] };
+        // Align / snap accuracy data from all Foxit frames (background and overlay documents).
+        try {
+            var ad = fxSharedDiag();
+            data.alignPoints = ad.alignPoints;
+            data.magnifier = ad.magnifier || []; // RxCore magnifier event log (fxMagDiag)
+            data.snapStats = Object.assign({}, foxview._fxSnapStats, { queued: !!foxview._fxSnapStats.queued });
+            data.renderStats = { req: foxview._fxRenderStats.req, res: foxview._fxRenderStats.res, errors: foxview._fxRenderStats.errors, slow: foxview._fxRenderStats.slow, stalled: foxview._fxRenderStats.stalled, maxMs: foxview._fxRenderStats.maxMs, pending: Object.keys(foxview._fxRenderStats.pending).length };
+            data.snaps = ad.snaps;
+        } catch (e) { data.alignError = e.message; }
+        try {
+            var blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
+            var a = document.createElement('a');
+            var stamp = new Date().toISOString().replace(/[:.]/g, '-');
+            a.href = URL.createObjectURL(blob);
+            a.download = 'foxit-diag-' + stamp + '.json';
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+            console.log('[FoxitDiag] saved ' + a.download + ' (' + data.entries.length + ' events, ' + data.jumps.length + ' jump samples, ' + (data.alignPoints ? data.alignPoints.length : 0) + ' align points, ' + (data.snaps ? data.snaps.length : 0) + ' snaps)');
+        } catch (e) {
+            console.log('[FoxitDiag] download failed', e);
+        }
+    }
+    // ===== end Foxit 12 scroll abstraction =====
+
+    if (fxDiagEnabled()) { // diagnostics off by default (see fxDiagEnabled)
+    window.foxitLayoutDump = foxitLayoutDump;
+    window.foxitStartupDump = fxlogDump;
+    window.foxitScrollTable = fxScrollTable;
+    window.foxitScrollProbe = foxitScrollProbe;
+    window.foxitDiagDownload = foxitDiagDownload;
+    // Foxit 12 diagnostics (2026-11-27): does this frame's Foxit worker still answer? (used by foxitPing)
+    window.foxitPingSelf = function () {
+        var t0 = performance.now();
+        var res = { file: foxview.filename || null, open: !!foxview.fileOpen, pendingRenders: Object.keys(foxview._fxRenderStats.pending).length, snapBusy: !!foxview._fxSnapStats.busy };
+        if (!foxview.pdfViewer || !foxview.pdfViewer.getCurrentPDFDoc()) {
+            res.status = 'no document';
+            return Promise.resolve(res);
+        }
+        var timeout = new Promise(function (resolve) { setTimeout(function () { resolve('timeout'); }, 3000); });
+        var work = foxview.pdfViewer.getCurrentPDFDoc().getPageByIndex(0).then(function (page) {
+            return page.render(0.05, 0, { x: 0, y: 0, width: 16, height: 16 }, ['page'], 'view').then(function () { return 'ok'; });
+        }).catch(function (e) { return 'error: ' + (e && e.message ? e.message : String(e)); });
+        return Promise.race([work, timeout]).then(function (status) {
+            res.status = status;
+            res.ms = Math.round(performance.now() - t0);
+            fxlog('foxit.ping', res);
+            return res;
+        });
+    };
+    } // end diagnostics-only helpers
+    // Also reachable from the parent ("top") console context. Registered when this frame opens a file,
+    // so the helpers point at the frame showing the document (not the spare frame).
+    // Foxit 12: lists what Foxit's view mode objects contain, to find the layout object that holds the
+    // virtual document scroll height (what Foxit's own scrollbar reads). Result is logged and stored in the diagnostics.
+    function foxitProbeViewMode() {
+        var out = [];
+        var describe = function (label, obj) {
+            if (!obj || typeof obj !== 'object') {
+                out.push({ path: label, type: obj === null ? 'null' : typeof obj });
+                return;
+            }
+            var proto = Object.getPrototypeOf(obj);
+            var methods = proto ? Object.getOwnPropertyNames(proto).filter(function (n) { return n !== 'constructor'; }) : [];
+            var own = [];
+            try { own = Object.getOwnPropertyNames(obj); } catch (e) {}
+            out.push({
+                path: label,
+                ctor: proto && proto.constructor ? proto.constructor.name : '?',
+                hasGetScrollHeight: typeof obj.getScrollHeight === 'function',
+                scrollHeight: typeof obj.getScrollHeight === 'function' ? (function () { try { return obj.getScrollHeight(); } catch (e) { return 'err'; } })() : undefined,
+                ownProps: own.slice(0, 60).join(','),
+                methods: methods.slice(0, 60).join(',')
+            });
+        };
+        var pv = foxview.pdfViewer;
+        var mgr = null, dr = null, cvm = null;
+        try { mgr = pv.getViewModeManager(); } catch (e) {}
+        try { dr = pv.getPDFDocRender(); } catch (e) {}
+        try { cvm = mgr && mgr.getCurrentViewMode ? mgr.getCurrentViewMode() : null; } catch (e) {}
+        describe('viewModeManager', mgr);
+        describe('viewModeManager.getCurrentViewMode()', cvm);
+        if (cvm) { describe('...getCurrentViewMode().host', cvm.host); }
+        describe('docRender', dr);
+        if (dr) {
+            try { describe('docRender.getCurrentViewMode()', dr.getCurrentViewMode ? dr.getCurrentViewMode() : null); } catch (e) {}
+            describe('docRender.pagesRender', dr.pagesRender);
+            if (dr.pagesRender) {
+                describe('docRender.pagesRender.viewMode', dr.pagesRender.viewMode);
+                if (dr.pagesRender.viewMode) { describe('docRender.pagesRender.viewMode.host', dr.pagesRender.viewMode.host); }
+            }
+        }
+        describe('scrollWrap', foxview.fxScrollWrap());
+        fxlog('viewMode.probe', { entries: out });
+        console.log('%c[FoxitViewModeProbe]', 'color:#06c;font-weight:bold', out);
+        return out;
+    }
+
+    // Foxit 12: shows what the bookmark tree (getBookmarksJson) and the 11.1+ async destination API
+    // (BookmarkDataService.getBookmarkDestination) return, for the first few bookmarks.
+    function foxitProbeBookmarks() {
+        var doc = foxview.pdfViewer ? foxview.pdfViewer.getCurrentPDFDoc() : null;
+        var svc = null;
+        try { svc = foxview.pdfViewer.getBookmarkDataService(); } catch (e) {}
+        var result = { hasService: !!svc };
+        var strip = function (b) {
+            var o = {};
+            Object.keys(b || {}).forEach(function (k) { if (k !== 'children') { o[k] = b[k]; } });
+            o.childCount = b && b.children ? b.children.length : 0;
+            return o;
+        };
+        var p1 = doc ? doc.getBookmarksJson().then(function (tree) {
+            var list = tree && tree.children ? tree.children : (Array.isArray(tree) ? tree : []);
+            result.jsonRootKeys = tree ? Object.keys(tree) : null;
+            result.jsonFirst = list.slice(0, 3).map(strip);
+            return list;
+        }).catch(function (e) { result.jsonError = String(e && e.message || e); return []; }) : Promise.resolve([]);
+        var p2 = svc && svc.getFirstLevelBookmarks ? svc.getFirstLevelBookmarks().then(function (list) {
+            result.svcFirst = (list || []).slice(0, 3).map(function (b) { return strip(b); });
+            return list || [];
+        }).catch(function (e) { result.svcError = String(e && e.message || e); return []; }) : Promise.resolve([]);
+        return Promise.all([p1, p2]).then(function (lists) {
+            var first = (lists[1] && lists[1][0]) || (lists[0] && lists[0][0]);
+            var id = first ? (first.id !== undefined ? first.id : first.bookmarkId) : undefined;
+            result.probeId = id;
+            if (svc && svc.getBookmarkDestination && id !== undefined) {
+                return svc.getBookmarkDestination(id).then(function (dest) {
+                    result.destination = dest;
+                }).catch(function (e) { result.destError = String(e && e.message || e); });
+            }
+        }).then(function () {
+            fxlog('bookmarks.probe', result);
+            console.log('%c[FoxitBookmarkProbe]', 'color:#06c;font-weight:bold', result);
+            return result;
+        });
+    }
+
+    function fxExposeToParent() {
+        if (!fxDiagEnabled()) { return; } // diagnostics off: no console helpers on the page
+        try {
+            window.parent.foxitProbeBookmarks = foxitProbeBookmarks;
+            window.parent.foxitProbeViewMode = foxitProbeViewMode;
+            window.parent.foxitLayoutDump = foxitLayoutDump;
+            window.parent.foxitStartupDump = fxlogDump;
+            window.parent.foxitScrollTable = fxScrollTable;
+            window.parent.foxitScrollProbe = foxitScrollProbe;
+            window.parent.foxitZoomTable = fxZoomTable;
+            window.parent.foxitDiagDownload = foxitDiagDownload;
+            // Page-at-a-time detection check: Foxit view mode, page count and the resulting flag.
+            window.parent.foxitViewModeInfo = function () {
+                var noncont = foxview.fxDetectNonContinuous('console');
+                var d = null;
+                try { d = foxview.pdfViewer.getCurrentPDFDoc(); } catch (e) {}
+                var info = { viewMode: foxview.fxGetViewModeName(), numpages: d ? d.getPageCount() : null, nonContinuous: noncont };
+                console.log('[FoxitViewMode]', info);
+                return info;
+            };
+            // Foxit worker health check for every Foxit frame: a tiny 16x16 render with a 3 s timeout.
+            window.parent.foxitPing = function () {
+                var frames = window.parent.document.querySelectorAll('iframe');
+                var results = [];
+                var jobs = [];
+                frames.forEach(function (fr) {
+                    var w = null;
+                    try { w = fr.contentWindow; } catch (e) { w = null; }
+                    if (!w || typeof w.foxitPingSelf !== 'function') { return; }
+                    jobs.push(w.foxitPingSelf().then(function (r) { r.frame = fr.id; results.push(r); }));
+                });
+                return Promise.all(jobs).then(function () {
+                    console.table(results);
+                    return results;
+                });
+            };
+            // Clears the shared align / snap data (both documents) before a new align test.
+            window.parent.foxitAlignReset = function () {
+                var ad = fxSharedDiag();
+                ad.alignPoints.length = 0;
+                ad.snaps.length = 0;
+                if (ad.magnifier) { ad.magnifier.length = 0; }
+                console.log('[FoxitAlign] align/snap data cleared');
+            };
+        } catch (e) {}
+    }
+    window.foxitStartupEntries = function () { return fxlogState.entries; };
+
+    window.addEventListener('error', function (ev) {
+        fxlog('window.error', { message: ev.message, source: ev.filename, line: ev.lineno, col: ev.colno });
+    });
+    window.addEventListener('unhandledrejection', function (ev) {
+        var r = ev.reason;
+        fxlog('unhandledrejection', { reason: (r && (r.message || r.error)) || String(r) });
+    });
+    // ===== end Foxit startup diagnostics =====
 
     		// === Load Open Sans via the FontFace API (no CSS @font-face needed) ===
 
@@ -137,6 +1013,8 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
 
             RxCore.scrollBarCheck();
             RxCore.foxitonScrollupdate(pagepos, foxview.curpage);
+            // Foxit 12: also sync the other visible pages (continuous mode) from Foxit.
+            foxview.fxRequestGeometrySync('scroll');
         }
     }
 
@@ -230,6 +1108,8 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                     }
 
                     foxview.firstrender = false;
+                    foxview._fxViewModeLogged = null;
+                    foxview.fxDetectNonContinuous('firstRender');
 
                     if (foxview.createRxDoc) {
                         RxCore.createFoxitDoc(foxview);
@@ -292,6 +1172,35 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         foxview.rxresize = false;
 
 
+        // Foxit 11+/12 changed the default scroll wrapper to CustomScrollWrap (own scrollbars, native scrollTop forced to 0,
+        // layout sized with height:100%). Our integration relies on native window scrolling inside this iframe
+        // (window.scrollTo / window.onscroll / document.body.scrollHeight), which was the v10 default.
+        // Native window scrolling does NOT work with the v12 virtual-list layout (document height collapses).
+        // Default: use Foxit 12's own CustomScrollWrap; all scroll access goes through foxview.fxGetScroll()/fxScrollTo() etc.
+        // foxview.useNativeScrollWrap = true selects the v10-style window ScrollWrap (kept for comparison only).
+        var viewerCustoms = {};
+        // On v10 the window ScrollWrap is already the default, so only force it on v12 (comparison mode).
+        if (foxview.fxVirtualList && foxview.useNativeScrollWrap && PDFViewCtrl.ScrollWrap) {
+            viewerCustoms.ScrollWrap = PDFViewCtrl.ScrollWrap;
+        }
+
+        // Foxit 12 renderMode: 'offscreen' (Chrome/Edge default: worker draws directly into the page canvas via
+        // OffscreenCanvas; the canvas CSS size changes before the new bitmap arrives -> temporary white strip /
+        // content shift during zoom) or 'transfer' (worker renders a bitmap and swaps it in when complete).
+        // Test override without editing this file (run in the foxitframe console, then reload):
+        //   localStorage.setItem('foxitRenderMode', 'offscreen' | 'transfer')   /  localStorage.removeItem('foxitRenderMode')
+        var renderMode = foxview.renderMode;
+        try {
+            var lsRenderMode = window.localStorage.getItem('foxitRenderMode');
+            if (lsRenderMode === 'offscreen' || lsRenderMode === 'transfer') {
+                renderMode = lsRenderMode;
+            }
+        } catch (e) {}
+        // Note: Foxit 12 reads renderMode from options.customs, not from the top-level options.
+        if (renderMode) {
+            viewerCustoms.renderMode = renderMode;
+        }
+
         foxview.pdfViewer = new foxview.PDFViewer({
             //fontPath: './assets/fonts',
             //fontInfoPath: './assets/fontInfo.csv',   // Set the path for the font information file.
@@ -301,12 +1210,17 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                 licenseSN: licenseSN,
                 licenseKey: licenseKey
             },
-            maxScale :foxview.nMaxScale
+            maxScale :foxview.nMaxScale,
+            customs: viewerCustoms
         });
 
         var szdivhashid = '#' + zsdivid;
 
         foxview.pdfViewer.config.noJSFrame = true;
+        if (foxview.zoomSmoothFix) {
+            foxview.fxInstallZoomSmoothing(foxview.pdfViewer);
+        }
+        fxlog('viewer.init', { libPath: foxview.libpath, div: szdivhashid, fxVirtualList: foxview.fxVirtualList, useNativeScrollWrap: foxview.useNativeScrollWrap, nativeScrollWrap: !!viewerCustoms.ScrollWrap, renderMode: renderMode, effectiveRenderMode: (foxview.pdfViewer.config && foxview.pdfViewer.config.renderMode) });
         foxview.pdfViewer.init(szdivhashid);
 
 
@@ -388,11 +1302,14 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
     };
 
     this.closeFile = function () {
+        fxlog('closeFile.call', { filename: foxview.filename });
         if (foxview.pdfViewer) {
             foxview.pdfViewer.close(function () {
                 return true;
             }, function () {
+                fxlog('closeFile.done');
                 foxview.fileOpen = false;
+                foxview.rxdoc = null; // Foxit 12: drop the back-reference to the RxCore document
                 foxview.cleanUp();
                 //foxview.limitedClenup();
                 init();
@@ -412,7 +1329,8 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         if (pdfViewer) {
             
             foxview.pdfViewer.eventEmitter.on(ViewerEvents.jrLicenseSuccess, () => {
-            
+
+                fxlog('jrLicenseSuccess', { rxCorePresent: !!RxCore, divnum: foxview.divnum });
                 //do something
                 if(RxCore){
                     //console.log("foxit ready");
@@ -524,11 +1442,19 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
             filename = getFileName(url);
         }
     
+        fxlogReset('getBlobfromURL');
+        fxlogState.downloadPending = true;
+        fxlog('download.start', { url: url, filename: filename });
+
         const request = new XMLHttpRequest();
         request.open('GET', url, true);
         request.responseType = 'blob';
+        request.onerror = function () {
+            fxlog('download.error', { status: request.status });
+        };
         request.onload = function () {
 
+            fxlog('download.done', { status: request.status, bytes: request.response ? request.response.size : 0 });
             RxCore.onPDFloadprogress(100);
             const file = new File([request.response], filename, {
                 type: 'application/pdf',
@@ -540,6 +1466,10 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         request.onprogress = function (event) {
             if (event.lengthComputable) {
               const progress = Math.round((event.loaded / event.total) * 95);
+              if (progress >= fxlogState.lastProgress + 25) {
+                  fxlogState.lastProgress = progress;
+                  fxlog('download.progress', { progress: progress });
+              }
               RxCore.onPDFloadprogress(progress);
           
               /*window.parent.postMessage({
@@ -552,6 +1482,8 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
     };
 
     this.openPDFURL = function (url, filename) {
+
+        fxExposeToParent(); // console helpers also for documents opened by URL (server cache)
 
         if (foxview.useblobfromurl){
             foxview.getBlobfromURL(url, filename);
@@ -629,8 +1561,24 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
             foxview.onZoomToSuccess(foxview.pdfViewer, PDFViewCtrl.Events);
             foxview.onZoomToFailed(foxview.pdfViewer, PDFViewCtrl.Events);
 
-            foxview.pdfViewer.openPDFByFile(pdf, { password: '', fdf: { file: fdf } }).catch(function (error) {
+            if (!fxlogState.downloadPending) {
+                fxlogReset('openPDF');
+            }
+            fxlogState.downloadPending = false;
+            fxExposeToParent();
+            fxlog('openPDF.call', {
+                filename: filename,
+                size: file.size,
+                createRxDoc: foxview.createRxDoc,
+                listeners_openFileSuccess: fxlogListenerCount(PDFViewCtrl.Events.openFileSuccess),
+                listeners_renderPageSuccess: fxlogListenerCount(PDFViewCtrl.Events.renderPageSuccess)
+            });
+
+            foxview.pdfViewer.openPDFByFile(pdf, { password: '', fdf: { file: fdf } }).then(function () {
+                fxlog('openPDFByFile.resolved');
+            }).catch(function (error) {
                 //console.log(error);
+                fxlog('openPDFByFile.error', { error: error && (error.error !== undefined ? error.error : error.message) });
 
                 let manager = foxview.pdfViewer.viewModeManager;
                 manager.switchTo("continuous-view-mode");
@@ -643,10 +1591,40 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         }
     };
 
+    // Page-at-a-time ("locked page view") detection, 2026-11-30.
+    // Replaces the old heuristic (page top exactly at 0 after a pan), which was unreliable. Foxit applies the
+    // document's preferred page layout when it opens the PDF, so the view mode Foxit is actually in tells us
+    // whether pages scroll continuously or change a whole page at a time. Works the same on Foxit 10 and 12.
+    // single-page / facing (non-continuous) -> bNonContinuousScroll = true; continuous modes -> false.
+    // A one-page document is always treated as continuous (Foxit 12 opens those in single-page mode).
+    this.fxGetViewModeName = function () {
+        try {
+            var vm = foxview.pdfViewer.getViewModeManager ? foxview.pdfViewer.getViewModeManager() : foxview.pdfViewer.viewModeManager;
+            var cur = vm && vm.getCurrentViewMode ? vm.getCurrentViewMode() : (vm ? vm.currentViewMode : null);
+            return cur && cur.getName ? cur.getName() : null;
+        } catch (e) { return null; }
+    };
+    this.fxDetectNonContinuous = function (reason) {
+        if (!foxview.pdfViewer) { return foxview.bNonContinuousScroll; }
+        var name = foxview.fxGetViewModeName();
+        if (!name) { return foxview.bNonContinuousScroll; }
+        var numpages = 0;
+        try { var d = foxview.pdfViewer.getCurrentPDFDoc(); numpages = d ? d.getPageCount() : 0; } catch (e) {}
+        var paged = name.indexOf('continuous') === -1 && (name.indexOf('single') !== -1 || name.indexOf('facing') !== -1);
+        var noncont = paged && numpages > 1;
+        if (noncont !== foxview.bNonContinuousScroll || foxview._fxViewModeLogged !== name) {
+            foxview._fxViewModeLogged = name;
+            fxlog('viewMode.detect', { reason: reason, viewMode: name, numpages: numpages, nonContinuous: noncont });
+        }
+        foxview.bNonContinuousScroll = noncont;
+        return noncont;
+    };
+
     this.switchViewmode = function (viewmode) {
         if (!foxview.pdfViewer) {
             return;
         }
+        foxview._fxViewModeSource = null;
     
         const manager = foxview.pdfViewer.getViewModeManager
             ? foxview.pdfViewer.getViewModeManager()
@@ -657,6 +1635,7 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         }
     
         manager.switchTo(viewmode);
+        foxview.fxDetectNonContinuous('switchViewmode:' + viewmode);
     };
     this.getTextSearch = function (szkeyword, pageindex, returnmethod, casesens, wholeword) {
         let pdfDoc = undefined;
@@ -728,11 +1707,63 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                 if (bookmarks) {
 
                     RxCore.setPDFBookmarks(bookmarks.children);
+                    // Foxit 11.1+: the tree no longer carries page/left/top. Fill them in (in place, on the
+                    // same objects the GUI holds) from BookmarkDataService.getBookmarkDestination(id).
+                    foxview.fxFillBookmarkDestinations(bookmarks.children);
                 }else{
                     RxCore.setPDFBookmarks(bookmarks);
                 }
+            }).catch(function (e) {
+                fxlog('bookmarks.error', { error: e && e.message ? e.message : String(e) });
             });
         }
+    };
+
+    // Foxit 11.1+ async bookmark destinations -> the v10 fields RxCore uses (navigateBookmark/showBookmark):
+    // page (0-based page index), left, top (PDF coordinates), plus zoomMode/zoomFactor.
+    foxview.fxFillBookmarkDestinations = function (list) {
+        var svc = null;
+        try { svc = foxview.pdfViewer.getBookmarkDataService(); } catch (e) {}
+        if (!svc || typeof svc.getBookmarkDestination !== 'function' || !list) {
+            fxlog('bookmarks.destinations', { skipped: true, hasService: !!svc });
+            return Promise.resolve();
+        }
+        var nodes = [];
+        var collect = function (arr) {
+            for (var i = 0; i < arr.length; i++) {
+                var b = arr[i];
+                if (!b) { continue; }
+                if (b.id !== undefined && b.page === undefined) { nodes.push(b); }
+                if (b.children && b.children.length) { collect(b.children); }
+            }
+        };
+        collect(list);
+        var filled = 0, failed = 0;
+        var batch = 10;
+        var runBatch = function (start) {
+            if (start >= nodes.length) {
+                fxlog('bookmarks.destinations', { total: nodes.length, filled: filled, failed: failed });
+                return Promise.resolve();
+            }
+            var part = nodes.slice(start, start + batch);
+            return Promise.all(part.map(function (b) {
+                return svc.getBookmarkDestination(b.id).then(function (dest) {
+                    if (dest && isFinite(dest.pageIndex) && dest.pageIndex >= 0) {
+                        b.page = dest.pageIndex;
+                        b.left = dest.left;
+                        b.top = dest.top;
+                        b.zoomMode = dest.zoomMode;
+                        b.zoomFactor = dest.zoomFactor;
+                        filled++;
+                    } else {
+                        failed++; // e.g. a URI / JavaScript bookmark without a page destination
+                    }
+                }).catch(function () { failed++; });
+            })).then(function () {
+                return runBatch(start + batch);
+            });
+        };
+        return runBatch(0);
     };
 
     this.getLayerNodes = function () {
@@ -771,7 +1802,11 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                 //foxview.pagestates[0].height = pheight;
 
 
+                var rs = foxview._fxRenderStats; // Foxit 12 diagnostics (2026-11-27): magnifier render timing
+                var rid = ++rs.nextId; rs.req++; rs.pending[rid] = { t: performance.now(), page: pgindex, scale: scale };
+                var rdone = function (ok) { var p = rs.pending[rid]; if (!p) { return; } delete rs.pending[rid]; var ms = Math.round(performance.now() - p.t); rs.res++; rs.lastMs = ms; if (ms > rs.maxMs) { rs.maxMs = ms; } if (!ok) { rs.errors++; } if (ms > 1000) { rs.slow++; fxlog('render.slow', { id: rid, ms: ms, ok: ok }); } };
                 page.render(pagescale, rotate, area, contentsFlags, usage).then(function (bitmap) {
+                    rdone(true);
                     pgindex = page.info.index;
                     //RxCore.setBirdsEyeFoxit(bitmap, pgindex);
                     //RxCore.setPageBitmap(bitmap, pgindex);
@@ -779,6 +1814,7 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
 
                     //foxview.pagestates[pagenum].thumbadded = true;
                 }).catch(function (error) {
+                    rdone(false);
                     //console.log(error);
                     callback(error);
                     console.log(error);
@@ -915,7 +1951,26 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                 //foxview.pagestates[0].height = pheight;
 
 
+                // Foxit 12 diagnostics (2026-11-27): full-page render size/timing (compare overlay, print).
+                var rs = foxview._fxRenderStats;
+                var rid = 'full' + (++rs.nextId);
+                var mpx = Math.round(area.width * area.height / 1e5) / 10;
+                rs.req++;
+                rs.pending[rid] = { t: performance.now(), page: pgindex, scale: scale, kind: 'getBitmap', w: area.width, h: area.height, mpx: mpx };
+                fxlog('getBitmap.request', { id: rid, page: pgindex, scale: round(scale, 4), w: area.width, h: area.height, megapixels: mpx, approxMB: Math.round(mpx * 4), usage: usage });
+                var fdone = function (ok, info) {
+                    var p = rs.pending[rid];
+                    if (!p) { return; }
+                    delete rs.pending[rid];
+                    var ms = Math.round(performance.now() - p.t);
+                    rs.res++;
+                    if (ms > rs.maxMs) { rs.maxMs = ms; }
+                    if (!ok) { rs.errors++; }
+                    fxlog('getBitmap.result', Object.assign({ id: rid, ms: ms, ok: ok, megapixels: mpx }, info || {}));
+                };
+
                 page.render(pagescale, rotate, area, contentsFlags, usage).then(function (bitmap) {
+                    fdone(!!bitmap, { bw: bitmap ? bitmap.width : null, bh: bitmap ? bitmap.height : null });
                     pgindex = page.info.index;
                     //RxCore.setBirdsEyeFoxit(bitmap, pgindex);
                     //RxCore.setPageBitmap(bitmap, pgindex);
@@ -923,6 +1978,7 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
 
                     //foxview.pagestates[pagenum].thumbadded = true;
                 }).catch(function (error) {
+                    fdone(false, { error: error && error.message ? error.message : String(error) });
                     //console.log(error);
                     callback(error);
                     console.log(error);
@@ -1428,6 +2484,7 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
 
         if (foxview.pdfViewer && pagenum == foxview.curpage) {
             foxview.scale /= factor;
+            fxlogZoom('zoomOut', { page: pagenum, factor: factor, scale: foxview.scale });
             foxview.pdfViewer.zoomTo(foxview.scale);
             foxview.pagestates[pagenum].rendered = false;
         }
@@ -1446,6 +2503,7 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         if (foxview.pdfViewer && pagenum == foxview.curpage) {
             foxview.scale *= factor;
 
+            fxlogZoom('zoomIn', { page: pagenum, factor: factor, scale: foxview.scale });
             foxview.pdfViewer.zoomTo(foxview.scale);
             foxview.pagestates[pagenum].rendered = false;
         }
@@ -1587,6 +2645,7 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
 
         var position = {pageIndex : pagenum, x : newpos.x, y : newpos.y};
 
+        fxlogZoom('pantopoint', { page: pagenum, scale: foxview.scale, position: position });
         foxview.pdfViewer.zoomTo(foxview.scale, position);
 
     };
@@ -1634,14 +2693,59 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         foxview.pagestates[pagenum].rendered = false;
         foxview.rendering = true;
  
-        const position = {
-            pageIndex: pagenum,
-            x: newpos.mx,
-            y: newpos.my
-        };
- 
-        foxview.pdfViewer.zoomAtPosition(factor, position);
- 
+        // RxCore (zoom window, centre zoom) passes in newpos.x/y the PDF point (page coordinates,
+        // rotation corrected) that should end up at the top-left of the view: rect centre minus half
+        // the canvas. zoomTo(scale, {pageIndex, x, y}) places exactly that PDF point top-left.
+        // zoomAtPosition(mx, my) instead keeps a *screen* point fixed, which left the zoom area
+        // wherever it was drawn instead of centring it.
+        if (isFinite(newpos.x) && isFinite(newpos.y)) {
+            const position = {
+                pageIndex: pagenum,
+                x: newpos.x,
+                y: newpos.y
+            };
+            fxlogZoom('zoomtopointdirect', { page: pagenum, factor: factor, position: position, mode: 'zoomTo(pdf top-left)' });
+            var fxZoomP = foxview.pdfViewer.zoomTo(factor, position);
+            // Foxit 12 diagnostics: where did the requested PDF point land? Expected: top-left of the view (0,0).
+            Promise.resolve(fxZoomP).catch(function () {}).then(function () {
+                requestAnimationFrame(function () {
+                    requestAnimationFrame(function () {
+                        var r = foxview.getPagePos(pagenum);
+                        var ps = foxview.pagestates[pagenum] || {};
+                        var pdfW = ps.width, pdfH = ps.height;
+                        var host = foxview.fxScrollHost();
+                        var hostRect = host ? host.getBoundingClientRect() : { left: 0, top: 0 };
+                        var res = { page: pagenum, factor: round(factor, 4), reqPdf: { x: round(position.x, 1), y: round(position.y, 1) }, rotation: ps.rotation };
+                        if (r && pdfW && pdfH) {
+                            var pxPerPtX = r.width / pdfW, pxPerPtY = r.height / pdfH;
+                            // rotation 0 only: PDF y is up from the page bottom.
+                            var sx = r.left + position.x * pxPerPtX - hostRect.left;
+                            var sy = r.top + (pdfH - position.y) * pxPerPtY - hostRect.top;
+                            res.pageRect = { l: Math.round(r.left), t: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+                            res.pxPerPt = round(pxPerPtX, 4);
+                            res.pointOnScreen = { x: Math.round(sx), y: Math.round(sy) };
+                            res.errorPx = { x: Math.round(sx), y: Math.round(sy) };
+                            res.errorPt = { x: round(sx / pxPerPtX, 1), y: round(sy / pxPerPtY, 1) };
+                        }
+                        var sc = foxview.fxGetScroll();
+                        res.scroll = { x: Math.round(sc.x), y: Math.round(sc.y) };
+                        res.view = foxview.fxGetViewportSize();
+                        res.content = foxview.fxGetScrollSize();
+                        fxlog('zoomtopointdirect.result', res);
+                        if (fxLogConsoleVerbose()) console.log('%c[FoxitZoomArea]', 'color:#c60;font-weight:bold', res);
+                    });
+                });
+            });
+        } else {
+            const position = {
+                pageIndex: pagenum,
+                x: newpos.mx,
+                y: newpos.my
+            };
+            fxlogZoom('zoomtopointdirect', { page: pagenum, factor: factor, position: position, mode: 'zoomAtPosition(screen)' });
+            foxview.pdfViewer.zoomAtPosition(factor, position);
+        }
+
     };
 
 
@@ -1712,7 +2816,10 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
             factor >= foxview.nMaxScale ||
             !foxview.pdfViewer ||
             pagenum !== foxview.curpage
-        ) return;
+        ) {
+            foxview._fxCenterReq = null; // no zoom -> no centring
+            return;
+        }
 
 
         foxview.scale = factor;
@@ -1728,10 +2835,226 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         };
 
         //console.log("zoomtopoint", position, factor);
+        fxlogZoom('zoomToPoint', { page: pagenum, factor: factor, position: position, centerAfter: !!foxview._fxCenterReq });
+        fxlog('zoomToPoint.rxState', { factor: round(factor, 4), deltaf: round(deltaf, 4), bIn: bIn, curFoxitScale: round(foxview.pdfViewer.getScale ? foxview.pdfViewer.getScale() : NaN, 4), rx: foxview.fxRxScaleState() });
 
-        foxview.pdfViewer.zoomAtPosition(factor, position);
-        
-    };    
+        var fxZoomP = foxview.pdfViewer.zoomAtPosition(factor, position);
+
+        // Foxit 12: zoom window (RxCore zoom_update) zooms around the rectangle centre and then asks
+        // for that point to be centred (setCenterAfterZoom). Do it once the zoom has completed.
+        if (foxview._fxCenterReq) {
+            Promise.resolve(fxZoomP).catch(function () {}).then(function () {
+                foxview.fxRunCenterAfterZoom();
+            });
+        }
+
+    };
+
+    // Foxit 12 (2026-11-26): called by RxCore zoom_update (zoom window) just before its zoom, with the
+    // zoom rectangle centre as a PDF point { pageIndex, x, y } (PDF page coordinates, y up).
+    this.setCenterAfterZoom = function (req) {
+        foxview._fxCenterReq = req ? { pageIndex: req.pageIndex, x: req.x, y: req.y, t: performance.now() } : null;
+        fxlog('centerAfterZoom.request', req ? { page: req.pageIndex, x: round(req.x, 1), y: round(req.y, 1) } : { cleared: true });
+    };
+
+    // Where is PDF point (x, y) of a page on screen, relative to Foxit's scroll host? (rotation 0 only)
+    foxview.fxPdfPointToView = function (pageIndex, x, y) {
+        var r = foxview.getPagePos(pageIndex);
+        var ps = foxview.pagestates[pageIndex] || {};
+        if (!r || !ps.width || !ps.height) {
+            return null;
+        }
+        var host = foxview.fxScrollHost();
+        var hostRect = host ? host.getBoundingClientRect() : { left: 0, top: 0 };
+        return {
+            x: r.left + x * (r.width / ps.width) - hostRect.left,
+            y: r.top + (ps.height - y) * (r.height / ps.height) - hostRect.top
+        };
+    };
+
+    foxview.fxRunCenterAfterZoom = function () {
+        var req = foxview._fxCenterReq;
+        foxview._fxCenterReq = null;
+        if (!req || performance.now() - req.t > 5000) {
+            return;
+        }
+        // Let Foxit finish the layout of the new scale before measuring.
+        requestAnimationFrame(function () {
+            requestAnimationFrame(function () {
+                var p = foxview.fxPdfPointToView(req.pageIndex, req.x, req.y);
+                if (!p) {
+                    fxlog('centerAfterZoom.skip', { reason: 'page not measurable', page: req.pageIndex });
+                    return;
+                }
+                // Foxit's visible area: host client size minus its scrollbar gutter (right/bottom padding).
+                var vp = foxview.fxGetViewportSize();
+                var cx, cy;
+                if (foxview.useNativeScrollWrap) {
+                    // Foxit 10 / window scrolling: clientWidth/Height already exclude the native scrollbars.
+                    cx = document.documentElement.clientWidth / 2;
+                    cy = document.documentElement.clientHeight / 2;
+                } else {
+                    var gutter = foxview.fxScrollbarInfo().size || 0;
+                    cx = (vp.width - gutter) / 2;
+                    cy = (vp.height - gutter) / 2;
+                }
+                var dx = p.x - cx;
+                var dy = p.y - cy;
+                var before = foxview.fxGetScroll();
+                fxlog('centerAfterZoom.pan', { page: req.pageIndex, pointInView: { x: Math.round(p.x), y: Math.round(p.y) }, viewCenter: { x: Math.round(cx), y: Math.round(cy) }, pan: { dx: Math.round(dx), dy: Math.round(dy) }, scrollBefore: { x: Math.round(before.x), y: Math.round(before.y) } });
+                if (Math.abs(dx) < 1 && Math.abs(dy) < 1) {
+                    return;
+                }
+                if (typeof RxCore.foxitPanCurrentPage === 'function') {
+                    // Through RxCore's pan, so RxCore's page model and the Foxit view stay in sync.
+                    RxCore.foxitPanCurrentPage(dx, dy);
+                } else {
+                    fxlog('centerAfterZoom.skip', { reason: 'RxCore.foxitPanCurrentPage missing (old rxcorefunctions.js)' });
+                    return;
+                }
+                requestAnimationFrame(function () {
+                    var after = foxview.fxPdfPointToView(req.pageIndex, req.x, req.y);
+                    var sc = foxview.fxGetScroll();
+                    var res = { pointInView: after ? { x: Math.round(after.x), y: Math.round(after.y) } : null, viewCenter: { x: Math.round(cx), y: Math.round(cy) }, scrollAfter: { x: Math.round(sc.x), y: Math.round(sc.y) } };
+                    fxlog('centerAfterZoom.result', res);
+                    if (fxLogConsoleVerbose()) console.log('%c[FoxitZoomArea]', 'color:#c60;font-weight:bold', res);
+                });
+            });
+        });
+    };
+
+    // ===== Foxit 12 (2026-11-26): page geometry comes from Foxit =====
+    // RxCore's dxpdf/dypdf must be what Foxit actually displays, not what RxCore computed. RxCore already
+    // takes them from Foxit in ScrollBarCheck -> foxitonScrollupdate(pagepos), but that only ran on a
+    // Foxit scroll event; when RxCore's own pan/zoom/fit wrote a computed value and Foxit did not scroll,
+    // the computed value stayed (e.g. ~4 px gutter offset at fit). This runs the sync after every
+    // RxCore pan/zoom and every render, once per frame, so Foxit's geometry always wins.
+    foxview.fxRxDoc = function () {
+        // Direct channel to this frame's own RxCore document (set by RxCore: foxitdoc.rxdoc).
+        return foxview.rxdoc || null;
+    };
+
+    // RxCore page scale state (read through the rxdoc channel) for diagnostics.
+    foxview.fxRxScaleState = function (rxpage) {
+        if (!rxpage) {
+            var d = foxview.fxRxDoc();
+            rxpage = (d && d.pages) ? d.pages[foxview.curpage] : null;
+        }
+        if (!rxpage) {
+            return null;
+        }
+        var s = {
+            dscalepdf: round(rxpage.dscalepdf, 5),
+            offscreenW: round(rxpage.offscreenwidth, 1),
+            offscreenH: round(rxpage.offscreenheight, 1),
+            pdfpageW: round(rxpage.pdfpagewidth, 1),
+            curpagescale: round(rxpage.curpagescale, 5)
+        };
+        try { s.pageScale = round(rxpage.getPDFpageScale(), 5); } catch (e) {}
+        return s;
+    };
+
+    foxview.fxRequestGeometrySync = function (reason) {
+        if (foxview._fxSyncPending) {
+            foxview._fxSyncReasons.push(reason);
+            return;
+        }
+        foxview._fxSyncPending = true;
+        foxview._fxSyncReasons = [reason];
+        requestAnimationFrame(function () {
+            foxview._fxSyncPending = false;
+            var reasons = foxview._fxSyncReasons;
+            foxview._fxSyncReasons = [];
+            foxview.fxSyncGeometryNow(reasons);
+        });
+    };
+
+    foxview.fxSyncGeometryNow = function (reasons) {
+        if (!foxview.fileOpen || !foxview.pageDimReady || foxview.rxresize) {
+            return;
+        }
+        var pagenum = foxview.curpage;
+        var pagepos = foxview.getPagePos(pagenum);
+        if (!pagepos) {
+            return;
+        }
+        var rxdoc = foxview.fxRxDoc();
+        var rxpage = (rxdoc && rxdoc.pages) ? rxdoc.pages[pagenum] : null;
+
+        // Drift check: how far was RxCore's own value from Foxit's before the sync?
+        var drift = null;
+        if (rxpage && isFinite(rxpage.dxpdf) && isFinite(rxpage.dypdf)) {
+            drift = { dx: round(rxpage.dxpdf - pagepos.left, 1), dy: round(rxpage.dypdf - pagepos.top, 1) };
+            // Scale drift: RxCore's page width (offscreenwidth * dscalepdf) vs Foxit's actual page width.
+            if (isFinite(rxpage.offscreenwidth) && isFinite(rxpage.dscalepdf) && pagepos.width > 0) {
+                drift.wRatio = round((rxpage.offscreenwidth * rxpage.dscalepdf) / pagepos.width, 4);
+            }
+        }
+
+        // Scale from Foxit too: RxCore's page width is offscreenwidth * dscalepdf. offscreenwidth is reset to
+        // Foxit's width on each render, dscalepdf by RxCore's own zoom maths; between a Foxit zoom and the
+        // next render the product could be off (2x seen after the initial fit), and a zoom window computed
+        // in that window used the wrong scale. Make the product equal Foxit's displayed page width.
+        var scaleFixed = false;
+        if (rxpage && rxpage.offscreenwidth > 0 && pagepos.width > 0 && isFinite(rxpage.dscalepdf)) {
+            var fxDscale = pagepos.width / rxpage.offscreenwidth;
+            if (Math.abs(fxDscale / rxpage.dscalepdf - 1) > 0.002) {
+                rxpage.dscalepdf = fxDscale;
+                scaleFixed = true;
+            }
+        }
+
+        // Continuous mode: RxCore also draws markup for the other visible pages, from their stored geometry.
+        // Sync every page Foxit currently has in the DOM (virtual list = visible pages + small buffer), not
+        // only the current one, so their markup stays attached to the page.
+        var otherSynced = [];
+        if (rxdoc && rxdoc.pages && typeof rxdoc.foxitonScrollupdate === 'function' && foxview.divelement) {
+            var containers = foxview.divelement.getElementsByClassName('fv__pdf-page-container');
+            for (var ci = 0; ci < containers.length; ci++) {
+                var idx = parseInt(containers[ci].dataset.index);
+                if (!isFinite(idx) || idx === pagenum || !rxdoc.pages[idx]) {
+                    continue;
+                }
+                var orect = containers[ci].getBoundingClientRect();
+                if (!(orect.width > 0)) {
+                    continue;
+                }
+                var opage = rxdoc.pages[idx];
+                if (opage.offscreenwidth > 0 && isFinite(opage.dscalepdf)) {
+                    opage.dscalepdf = orect.width / opage.offscreenwidth;
+                }
+                try {
+                    rxdoc.foxitonScrollupdate(orect, idx);
+                    otherSynced.push(idx);
+                } catch (e) {
+                    fxlog('geometry.sync.error', { page: idx, error: e.message });
+                }
+            }
+        }
+
+        if (rxdoc && typeof rxdoc.ScrollBarCheck === 'function') {
+            // This document's own ScrollBarCheck: scrollbar canvas size + foxitonScrollupdate(pagepos) + markup redraw.
+            rxdoc.ScrollBarCheck();
+        } else {
+            RxCore.scrollBarCheck();
+        }
+
+        fxlogState.geomSyncs = (fxlogState.geomSyncs || 0) + 1;
+        var big = drift && (Math.abs(drift.dx) > 0.5 || Math.abs(drift.dy) > 0.5 || (drift.wRatio && Math.abs(drift.wRatio - 1) > 0.002));
+        if (big || fxlogState.geomSyncs <= 5) {
+            fxlog('geometry.sync', {
+                n: fxlogState.geomSyncs,
+                reasons: reasons.join(','),
+                page: pagenum,
+                channel: rxdoc ? 'rxdoc' : 'global',
+                foxit: { l: round(pagepos.left, 1), t: round(pagepos.top, 1), w: round(pagepos.width, 1), h: round(pagepos.height, 1) },
+                rxDriftBefore: drift,
+                rxAfter: rxpage ? { dx: round(rxpage.dxpdf, 1), dy: round(rxpage.dypdf, 1), scaleFixed: scaleFixed } : null,
+                rxScale: foxview.fxRxScaleState(rxpage),
+                otherPages: otherSynced
+            });
+        }
+    };
 
     this.zoomdirect = function (pagenum, factor, scrolldata) {
         //foxview.zoomfit = true;
@@ -1758,6 +3081,7 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                 
 
                 foxview.rendering = true;
+                fxlogZoom('zoomdirect', { page: pagenum, factor: factor, hasScrolldata: !!scrolldata });
                 await foxview.pdfViewer.zoomTo(foxview.scale);
 
                 if(foxview.fileOpen){
@@ -1851,8 +3175,9 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
     };
 
     this.pageScroll = function (pagepos, pagenum) {
-        var scrollposy = window.scrollY || window.pageYOffset || 0;
-        var scrollposx = window.scrollX || window.pageXOffset || 0;
+        var fxPos = foxview.fxGetScroll();
+        var scrollposy = fxPos.y;
+        var scrollposx = fxPos.x;
 
         //foxitpage.scrolldata.width = window.document.body.scrollWidth;
         //foxitpage.scrolldata.height = window.document.body.scrollHeight;
@@ -1879,7 +3204,7 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         }
         
         //test disabling scrollto
-        window.scrollTo(scrollposx, scrollposy);
+        foxview.fxScrollTo(scrollposx, scrollposy);
 
         //console.log("pageScroll");
         
@@ -1926,8 +3251,9 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
             }
 
             if (num == foxview.numpages - 1) {
-                ypos = window.document.body.scrollHeight;
+                ypos = foxview.fxGetScrollSize().height;
             }
+            fxlog('gotoPage', { num: num, from: foxview.curpage, numpages: foxview.numpages, hasPagePos: pagepos != undefined, scrollY: Math.round(foxview.fxGetScroll().y) });
 
             //RxCore.refreshThumbnails();
             //window.scrollTo(0,ypos);
@@ -2279,7 +3605,8 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         if (pdfViewer) {
 
             pdfViewer.eventEmitter.on(ViewerEvents.pageNumberChange, function (newPageNumber) {
-                
+                fxlog('pageNumberChange', { newPageNumber: newPageNumber, curpage: foxview.curpage, gotopageused: foxview.gotopageused });
+
                 var bcurpagenotvisible = false;
                 
                 RxCore.foxitPageEvt(newPageNumber);
@@ -2307,8 +3634,13 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                             }
                         }
     
-                        window.scrollTo(0,ypos);
-                        
+                        // Foxit 12: virtual list - page may not be in the DOM (pagepos undefined);
+                        // then trust Foxit's own goToPage positioning instead of jumping to the top.
+                        fxlog('pageNumberChange.correct', { newPageNumber: newPageNumber, curpage: foxview.curpage, hasPagePos: pagepos != undefined, ypos: Math.round(ypos), notVisible: bcurpagenotvisible });
+                        if (pagepos != undefined) {
+                            foxview.fxScrollTo(0, ypos);
+                        }
+
                     }else{
                         foxview.setCurPage(newPageNumber - 1);
                     }
@@ -2337,6 +3669,19 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         if (pdfViewer) {
             pdfViewer.eventEmitter.on(ViewerEvents.openFileSuccess, function (pdfDoc) {
                 var pnum = pdfDoc.getPageCount();
+                fxlog('openFileSuccess', { numpages: pnum, createRxDoc: foxview.createRxDoc, rendersBefore: fxlogState.renderCount });
+
+                // Foxit 12: close the page-dimension gate until the initial scale is applied (see fxApplyInitialScale).
+                foxview.deferredPageHandoff = {};
+                foxview.pageDimReady = !foxview.pageDimGate;
+                foxview._fxViewModeSource = null;
+                foxview._fxPendingInitScale = null;
+                foxview._fxInitZoomStarted = false;
+
+                // Foxit 12: the window no longer scrolls; listen on Foxit's scroll wrapper instead of window.onscroll.
+                foxview.fxBindScrollListener(function () {
+                    myScroll();
+                });
 
                 //foxview.rxindex = RxCore.createFoxitDoc(foxview);
                 //RxCore.hidedisplayCanvas(true);
@@ -2385,12 +3730,14 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                     foxview.pagestates[0].height = pheight;
                     foxview.pagestates[0].rotation = rotation;
                     foxview.pagestates[0].originalrotation = rotation;
-                    
+
 
                     foxview.firstpagewidth = pwidth;
                     foxview.firstpageheight = pheight;
 
                     var initscale = RxCore.getPDFintialScale(pwidth, pheight);
+                    fxlogState.page0Ready = true;
+                    fxlog('page0.info', { width: pwidth, height: pheight, rotation: rotation, initscale: initscale, rendersBefore: fxlogState.renderCount });
                     RxCore.hidedisplayCanvas(true);
 
                     if (foxview.iframename != null) {
@@ -2413,8 +3760,14 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                     };
 
                     RxCore.forcepagesState(stateobj);
+                    fxlog('forcepagesState.done');
 
                     RxCore.scrollBarCheck();
+
+                    // Foxit 12: make Foxit display the scale RxCore assumes, then let RxCore take the page geometry.
+                    foxview.fxApplyInitialScale(initscale);
+                }).catch(function (err) {
+                    fxlog('page0.error', { error: err && err.message ? err.message : String(err) });
                 });
 
                 if (foxview.createRxDoc) {
@@ -2425,7 +3778,10 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                     RxCore.hidedisplayCanvas(true);
                     foxview.fileOpen = true;
 
+                    fxlog('createFoxitDoc.call');
                     RxCore.createFoxitDoc(foxview);
+                    fxlogState.rxDocCreated = true;
+                    fxlog('createFoxitDoc.return', { rxindex: foxview.rxindex });
 
 
 
@@ -2443,7 +3799,10 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                         newAnnotList.push(annotarray[i][j]);
                       }
                     }
+                    fxlog('annots.loaded', { count: newAnnotList.length });
                     RxCore.foxitAnnotlist(newAnnotList);
+                }).catch(function (err) {
+                    fxlog('annots.error', { error: err && err.message ? err.message : String(err) });
                 });
         
 
@@ -2600,7 +3959,10 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         var pagepos = foxview.getPagePos(num);
 
         //test disabling scrollto
-        window.scrollTo(0, pagepos.top);
+        if (pagepos != undefined) {
+            // getBoundingClientRect is viewport relative: add current scroll for the content position.
+            foxview.fxScrollTo(0, foxview.fxGetScroll().y + pagepos.top);
+        }
 
     };
 
@@ -2609,6 +3971,11 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
       };*/
 
     this.getScrollbarWidth = function () {
+        if (!foxview.useNativeScrollWrap) {
+            // Foxit 12: width of Foxit's own overlay scrollbar (8px), 0 if none is shown.
+            var sb = foxview.fxScrollbarInfo();
+            return (sb.vBarOn || sb.hBarOn) ? sb.size : 0;
+        }
         return window.innerWidth - document.documentElement.clientWidth;
     };
 
@@ -2667,6 +4034,9 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         //var ScrollHeight = window.document.body.scrollHeight;
         //var clientHeight = window.document.body.clientHeight;
 
+        if (!foxview.useNativeScrollWrap) {
+            return foxview.fxScrollbarInfo().vBarOn;
+        }
         return window.innerWidth > document.documentElement.clientWidth;
 
         //return ScrollHeight > clientHeight;
@@ -2677,6 +4047,9 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         //var ScrollWidth = window.document.body.scrollWidth;
         //var clientWidth = window.document.body.clientWidth;
 
+        if (!foxview.useNativeScrollWrap) {
+            return foxview.fxScrollbarInfo().hBarOn;
+        }
         return window.innerHeight > document.documentElement.clientHeight;
 
         //return ScrollWidth > clientWidth;
@@ -2692,8 +4065,9 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         var canvswidth = cw - scrbarw * 2;
         var canvsheight = ch - scrbarw * 2;
 
-        foxview.scrollWidthfactor = window.document.body.scrollWidth / canvswidth;
-        foxview.scrollHeightfactor = window.document.body.scrollHeight / canvsheight;
+        var fxSize = foxview.fxGetScrollSize();
+        foxview.scrollWidthfactor = fxSize.width / canvswidth;
+        foxview.scrollHeightfactor = fxSize.height / canvsheight;
     };
 
     this.getScrollFactors = function (cw, ch) {
@@ -2706,8 +4080,9 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         var canvswidth = cw - scrbarw * 2;
         var canvsheight = ch - scrbarw * 2;
 
-        var ScrollWidthfactor = window.document.body.scrollWidth / canvswidth;
-        var ScrollHeightfactor = window.document.body.scrollHeight / canvsheight;
+        var fxSize = foxview.fxGetScrollSize();
+        var ScrollWidthfactor = fxSize.width / canvswidth;
+        var ScrollHeightfactor = fxSize.height / canvsheight;
 
         return { ScrollWfactor: ScrollWidthfactor, ScrollHfactor: ScrollHeightfactor };
     };
@@ -2718,6 +4093,13 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
 
         foxview.vBarOn = foxview.vscrollbarvisible();
         foxview.hBarOn = foxview.hscrollbarvisible();
+
+        // Foxit 12 diagnostics: log only when the scrollbar state changes.
+        var fxBarKey = foxview.vBarOn + '/' + foxview.hBarOn;
+        if (foxview._fxLastBarKey !== fxBarKey) {
+            foxview._fxLastBarKey = fxBarKey;
+            fxlog('scrollbars', { vBarOn: foxview.vBarOn, hBarOn: foxview.hBarOn, width: foxview.getScrollbarWidth() });
+        }
 
         return { vBarOn: foxview.vBarOn, hBarOn: foxview.hBarOn };
     };
@@ -2741,8 +4123,9 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         //var scrollposy = window.scrollY || document.body.scrollTop || 0;
         //var scrollposx = window.scrollX || document.body.scrollLeft || 0;
 
-        var scrollposy = window.scrollY || window.pageYOffset || 0;
-        var scrollposx = window.scrollX || window.pageXOffset || 0;
+        var fxPos = foxview.fxGetScroll();
+        var scrollposy = fxPos.y;
+        var scrollposx = fxPos.x;
 
         scrollposy = scrollposy / foxview.scrollHeightfactor + gripoffset;
         scrollposx = scrollposx / foxview.scrollWidthfactor + gripoffset;
@@ -2762,15 +4145,17 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         //var scrollposy = window.scrollY || document.body.scrollTop || 0;
         //var scrollposx = window.scrollX || document.body.scrollLeft || 0;
 
-        var scrollposy = window.scrollY || window.pageYOffset || 0;
-        var scrollposx = window.scrollX || window.pageXOffset || 0;
+        var fxPos = foxview.fxGetScroll();
+        var scrollposy = fxPos.y;
+        var scrollposx = fxPos.x;
 
 
         scrollposy += y;
         scrollposx += x;
 
-        var ScrollWidth = window.document.body.scrollWidth;
-        var ScrollHeight = window.document.body.scrollHeight;
+        var fxSize = foxview.fxGetScrollSize();
+        var ScrollWidth = fxSize.width;
+        var ScrollHeight = fxSize.height;
 
         if (scrollposx < 0) {
             scrollposx = 0;
@@ -2787,10 +4172,10 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         }
 
         //test disabling scrollto
-        window.scrollTo(scrollposx, scrollposy);
-        
+        foxview.fxScrollTo(scrollposx, scrollposy);
 
-        
+
+
 
         //foxview.setmarkupPosition(pagenum);
 
@@ -2847,9 +4232,10 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
     
         foxview.setCurPage(pagenum);
     
-        // get current scroll positions
-        var scrollposy = window.scrollY || window.pageYOffset || 0;
-        var scrollposx = window.scrollX || window.pageXOffset || 0;
+        // get current scroll positions (Foxit 12: from Foxit's scroll wrapper, not the window)
+        var fxScrollStart = foxview.fxGetScroll();
+        var scrollposy = fxScrollStart.y;
+        var scrollposx = fxScrollStart.x;
 
 
         // adjust for mouse grip
@@ -2861,11 +4247,22 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
             scrollposy += mouse.my;
             scrollposx += mouse.mx;
         }
-    
+
         // clamp to document bounds
-        var ScrollWidth = document.body.scrollWidth;
-        var ScrollHeight = document.body.scrollHeight;
-    
+        var fxScrollSize = foxview.fxGetScrollSize();
+        var ScrollWidth = fxScrollSize.width;
+        var ScrollHeight = fxScrollSize.height;
+
+        // Foxit 12 safety net: a reported size smaller than the position Foxit is already at is wrong
+        // (virtual list DOM size). Do not clamp to it - Foxit's own scrollTo clamps to its real range.
+        var fxVpNow = foxview.fxGetViewportSize();
+        if (ScrollHeight < fxScrollStart.y + fxVpNow.height) {
+            ScrollHeight = Infinity;
+        }
+        if (ScrollWidth < fxScrollStart.x + fxVpNow.width) {
+            ScrollWidth = Infinity;
+        }
+
         scrollposx = Math.max(0, Math.min(scrollposx, ScrollWidth));
         scrollposy = Math.max(0, Math.min(scrollposy, ScrollHeight));
     
@@ -2893,18 +4290,47 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
     
         foxview.pagestates[pagenum].lastScrollY = scrollposy;
     
-        // update viewport scroll
-        window.scrollTo(scrollposx, scrollposy);
+        // update viewport scroll (Foxit 12: through Foxit's scroll wrapper)
+        var fxBeforeY = fxScrollStart.y;
+        foxview.fxScrollTo(scrollposx, scrollposy);
 
-        if (!foxview.bNonContinuousScroll && foxview.curpagerender) {
-            var pdfrect = foxview.curpagerender.getHandlerDOM().getBoundingClientRect();
-        
-            // Heuristic: if page top is at 0 in iframe, scrolling is non-continuous
-            if (pdfrect.top === 0) {
-                foxview.bNonContinuousScroll = true;
-                console.log("non continuous");
-            }
+        // Foxit 12: RxCore's pan_update has just written a computed dxpdf/dypdf. Re-sync from Foxit
+        // even if Foxit did not scroll (no scroll event -> the computed value would otherwise stay).
+        foxview.fxRequestGeometrySync('pan');
+
+        // Foxit 12 diagnostics: first 10 calls, then every 50th. Shows requested vs actual scroll,
+        // and whether something resets the position before the next frame.
+        fxlogState.scrollCalls = (fxlogState.scrollCalls || 0) + 1;
+        if (fxlogState.scrollCalls <= 10 || fxlogState.scrollCalls % 50 == 0) {
+            var fxCall = fxlogState.scrollCalls;
+            var fxAfterY = foxview.fxGetScroll().y;
+            var fxReqX = Math.round(scrollposx), fxReqY = Math.round(scrollposy);
+            requestAnimationFrame(function () {
+                var fxNext = foxview.fxGetScroll();
+                var fxSize = foxview.fxGetScrollSize();
+                var fxVp = foxview.fxGetViewportSize();
+                fxlog('scrolldeltaupdate', {
+                    n: fxCall,
+                    page: pagenum,
+                    mouse: { mx: round(mouse.mx, 1), my: round(mouse.my, 1) },
+                    reqX: fxReqX, reqY: fxReqY,
+                    beforeY: Math.round(fxBeforeY),
+                    afterY: Math.round(fxAfterY),
+                    nextFrameY: Math.round(fxNext.y),
+                    nextFrameX: Math.round(fxNext.x),
+                    beforeX: Math.round(fxScrollStart.x),
+                    contentW: fxSize.width,
+                    viewW: fxVp.width,
+                    bodyScrollH: fxSize.height,
+                    docScrollH: fxSize.height,
+                    innerH: fxVp.height,
+                    vGrip: foxview.onVBarGrip, hGrip: foxview.onHBarGrip
+                });
+            });
         }
+
+        // Keep the page-at-a-time flag in step with Foxit's view mode (cheap; replaces the old page-top heuristic).
+        foxview.fxDetectNonContinuous('scroll');
 
 
     };
@@ -2996,8 +4422,9 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         //var scrollposy = window.scrollY || document.body.scrollTop || 0;
         //var scrollposx = window.scrollX || document.body.scrollLeft || 0;
 
-        var scrollposy = window.scrollY || window.pageYOffset || 0;
-        var scrollposx = window.scrollX || window.pageXOffset || 0;
+        var fxPos = foxview.fxGetScroll();
+        var scrollposy = fxPos.y;
+        var scrollposx = fxPos.x;
 
 
         scrollposy += pagepos.top;
@@ -3011,8 +4438,9 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         var pagepos = foxview.getPagePos(foxview.curpage);
         var pageoffsets = foxview.scrollPageAdjust(pagepos);
 
-        var ScrollWidth = window.document.body.scrollWidth;
-        var ScrollHeight = window.document.body.scrollHeight;
+        var fxSize = foxview.fxGetScrollSize();
+        var ScrollWidth = fxSize.width;
+        var ScrollHeight = fxSize.height;
 
         var xpos = -pagerect.x;
         var ypos = -pagerect.y;
@@ -3041,7 +4469,7 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         }
 
         //test disabling scrollto
-        window.scrollTo(xpos, ypos);
+        foxview.fxScrollTo(xpos, ypos);
 
         //console.log('position ', xpos, ypos,'page ', pagenum, 'pageoffset ',pageoffsets);
 
@@ -3053,6 +4481,11 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
     };
 
     this.getScrollPosEx = function(){
+
+        if (!foxview.useNativeScrollWrap) {
+            var fxPos = foxview.fxGetScroll();
+            return { left: fxPos.x, top: fxPos.y };
+        }
 
         let doc = window.document.body;
 
@@ -3117,6 +4550,11 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
 
     this.getScrollPos = function (doc, offsettop) {
 
+        if (!foxview.useNativeScrollWrap) {
+            var fxPos = foxview.fxGetScroll();
+            return { left: fxPos.x, top: fxPos.y, bzeropos: fxPos.x == 0 && fxPos.y == offsettop };
+        }
+
         var left = (window.pageXOffset || doc.scrollLeft) - (doc.clientLeft || 0);
         var top = (window.pageYOffset || doc.scrollTop) - (doc.clientTop || 0);
 
@@ -3130,7 +4568,9 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
     this.onZoomToSuccess = function (pdfViewer, ViewerEvents) {
         if (pdfViewer) {
             pdfViewer.eventEmitter.on(ViewerEvents.zoomToSuccess, function (newScale, oldScale) {
-                
+                fxlogZoom('zoomToSuccess', { newScale: newScale, oldScale: oldScale });
+                foxview.fxRequestGeometrySync('zoomToSuccess');
+
                 /*foxview.vBarOn = foxview.vscrollbarvisible();
                 foxview.hBarOn = foxview.hscrollbarvisible();
 
@@ -3150,20 +4590,23 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                 var pagepos = foxview.getPagePos(foxview.curpage);
 
                 //foxview.pageScroll(pagepos, foxview.curpage);
+                if (foxview.pagestates[foxview.curpage] != undefined) {
+                    if (foxview.pagestates[foxview.curpage].doscroll) {
 
-                if (foxview.pagestates[foxview.curpage].doscroll) {
-
-                    foxview.pagestates[foxview.curpage].doscroll = false;
-
-                    //foxview.pagestates[foxview.curpage].pagescale  
-
-                    var scrollpos = foxview.pagestates[foxview.curpage].scrollArr.pop();
-
-                    var pagepos = foxview.getPagePos(foxview.curpage);
-
-                    //foxview.scrollupdate(scrollpos.pagerect, scrollpos.cw, scrollpos.ch, scrollpos.pagenum, true);
-                    
+                        foxview.pagestates[foxview.curpage].doscroll = false;
+    
+                        //foxview.pagestates[foxview.curpage].pagescale  
+    
+                        var scrollpos = foxview.pagestates[foxview.curpage].scrollArr.pop();
+    
+                        var pagepos = foxview.getPagePos(foxview.curpage);
+    
+                        //foxview.scrollupdate(scrollpos.pagerect, scrollpos.cw, scrollpos.ch, scrollpos.pagenum, true);
+                        
+                    }
+    
                 }
+
 
                 foxview.setmarkupPosition(foxview.curpage);
 
@@ -3566,10 +5009,13 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
 
                 //try again
 
-                if (foxview.pagestates[foxview.curpage].doscroll) {
-                    var scrollpos = foxview.pagestates[foxview.curpage].scrollArr.pop();
-                    foxview.zoomdirect(foxview.curpage, newScale, scrollpos);
+                if (foxview.pagestates[foxview.curpage] != undefined) {
+                    if (foxview.pagestates[foxview.curpage].doscroll) {
+                        var scrollpos = foxview.pagestates[foxview.curpage].scrollArr.pop();
+                        foxview.zoomdirect(foxview.curpage, newScale, scrollpos);
+                    }
                 }
+
             });
         }
     };
@@ -3889,7 +5335,173 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
 
     };
 
-    this.getSnapPointRotate = function(npagenum, x, y, callback) {
+    // ===== Foxit 12 diagnostics (2026-11-27): align / snap accuracy =====
+    // Keeps the last Foxit snap results (PDF point = ground truth) so align points can be compared with them.
+    foxview._fxSnapHistory = [];
+    // Shared store on the parent page: compare uses one Foxit iframe per document (background/overlay),
+    // so align points and snaps from both frames end up in one diagnostics download.
+    function fxSharedDiag() {
+        var host = window;
+        try { if (window.parent && window.parent !== window && window.parent.document) { host = window.parent; } } catch (e) { host = window; }
+        if (!host.__fxAlignDiag) {
+            host.__fxAlignDiag = { alignPoints: [], snaps: [] };
+        }
+        return host.__fxAlignDiag;
+    }
+    function fxFrameId() {
+        try { return window.frameElement ? window.frameElement.id : 'n/a'; } catch (e) { return 'n/a'; }
+    }
+    foxview.fxRecordSnap = function (pageIndex, pdfPt, devPt, scale, rotation, mouse) {
+        var rec = {
+            t: Math.round(performance.now()), page: pageIndex,
+            pdf: { x: pdfPt.x, y: pdfPt.y, type: pdfPt.type },
+            dev: { x: devPt.x, y: devPt.y }, scale: scale, rotation: rotation, mouse: mouse
+        };
+        foxview._fxSnapHistory.push(rec);
+        if (foxview._fxSnapHistory.length > 40) {
+            foxview._fxSnapHistory.shift();
+        }
+        // Shared copy (bounded), tagged with frame and file. Diagnostics only.
+        if (!fxDiagEnabled()) { return; }
+        var shared = fxSharedDiag().snaps;
+        shared.push(Object.assign({ at: new Date().toISOString(), frame: fxFrameId(), file: foxview.filename }, rec));
+        if (shared.length > 300) {
+            shared.shift();
+        }
+    };
+
+    // Called from RxCore's align tool ('getoverlayscale') with a canvas-pixel point.
+    // Reports the PDF coordinate (points, y up from page bottom, rotation 0) of that point three ways:
+    //   rx   - RxCore's own maths (dxpdf/dypdf, offscreenwidth*dscalepdf/pdfpagewidth) = what align uses
+    //   fx   - Foxit's live page rect (getPagePos) = where the page really is
+    //   snap - the nearest recent Foxit snap result (PDF point Foxit snapped to)
+    foxview.fxAlignProbe = function (label, devX, devY, rxpage, pixelRatio) {
+        try {
+            var r = pixelRatio || window.devicePixelRatio || 1;
+            var css = { x: devX / r, y: devY / r };
+            var res = { label: label, dev: { x: round(devX, 2), y: round(devY, 2) }, css: { x: round(css.x, 2), y: round(css.y, 2) }, ratio: r };
+            var idx = rxpage ? rxpage.pagenumber : foxview.curpage;
+            res.page = idx;
+            if (rxpage) {
+                var spw = rxpage.offscreenwidth * rxpage.dscalepdf;
+                var cps = spw / rxpage.pdfpagewidth;
+                res.rxState = { dxpdf: round(rxpage.dxpdf, 2), dypdf: round(rxpage.dypdf, 2), dscalepdf: round(rxpage.dscalepdf, 5), offscreenwidth: round(rxpage.offscreenwidth, 2), pdfW: round(rxpage.pdfpagewidth, 2), pdfH: round(rxpage.pdfpageheight, 2), cssPerPt: round(cps, 5) };
+                res.rx = { x: round((css.x - rxpage.dxpdf) / cps, 2), y: round(rxpage.pdfpageheight - (css.y - rxpage.dypdf) / cps, 2) };
+            }
+            var pr = foxview.getPagePos(idx);
+            var ps = foxview.pagestates[idx] || {};
+            if (pr && ps.width && ps.height) {
+                res.fxState = { left: round(pr.left, 2), top: round(pr.top, 2), width: round(pr.width, 2), height: round(pr.height, 2), pdfW: round(ps.width, 2), pdfH: round(ps.height, 2), cssPerPt: round(pr.width / ps.width, 5), rotation: ps.rotation };
+                res.fx = { x: round((css.x - pr.left) * ps.width / pr.width, 2), y: round(ps.height - (css.y - pr.top) * ps.height / pr.height, 2) };
+            }
+            if (res.rx && res.fx) {
+                res.rxMinusFx = { x: round(res.rx.x - res.fx.x, 2), y: round(res.rx.y - res.fx.y, 2) };
+            }
+            // Nearest snap result (by PDF distance to the Foxit-geometry point).
+            var ref = res.fx || res.rx;
+            if (ref) {
+                var best = null, bestD = Infinity;
+                for (var i = foxview._fxSnapHistory.length - 1; i >= 0; i--) {
+                    var s = foxview._fxSnapHistory[i];
+                    if (s.page !== idx) { continue; }
+                    var d = Math.hypot(s.pdf.x - ref.x, s.pdf.y - ref.y);
+                    if (d < bestD) { bestD = d; best = s; }
+                }
+                if (best && bestD < 20) {
+                    res.snap = { x: round(best.pdf.x, 2), y: round(best.pdf.y, 2), type: best.pdf.type, ageMs: Math.round(performance.now() - best.t) };
+                    if (res.fx) { res.fxMinusSnap = { x: round(res.fx.x - best.pdf.x, 2), y: round(res.fx.y - best.pdf.y, 2) }; }
+                    if (res.rx) { res.rxMinusSnap = { x: round(res.rx.x - best.pdf.x, 2), y: round(res.rx.y - best.pdf.y, 2) }; }
+                }
+            }
+            fxlog('align.point', res);
+            fxSharedDiag().alignPoints.push(Object.assign({ at: new Date().toISOString(), frame: fxFrameId(), file: foxview.filename }, res));
+            if (fxLogConsoleVerbose()) console.log('%c[FoxitAlign]', 'color:#06c;font-weight:bold', label, res);
+            return res;
+        } catch (e) {
+            fxlog('align.point.error', { label: label, error: e.message });
+            return null;
+        }
+    };
+
+    // ===== Foxit 12 (2026-11-27): serialised snap requests + stall diagnostics =====
+    // Before: a request arriving while one was in flight returned without calling back, so that RxCore
+    // page never asked again (pdfsnapready stuck false). Now only one request runs; the newest waiting
+    // request is queued and answered when the current one finishes (an older waiting one gets found:false).
+    foxview._fxSnapStats = { req: 0, res: 0, superseded: 0, slow: 0, stalled: 0, released: 0, maxMs: 0, lastMs: 0, busy: false, curId: 0, t: 0, queued: null };
+    foxview._fxRenderStats = { req: 0, res: 0, errors: 0, slow: 0, stalled: 0, maxMs: 0, lastMs: 0, pending: {}, nextId: 0 };
+    this.getSnapPointRotate = function (npagenum, x, y, callback) {
+        var st = foxview._fxSnapStats;
+        st.req++;
+        if (st.busy) {
+            if (st.queued) {
+                st.superseded++;
+                try { st.queued.callback({ found: false }); } catch (e) {}
+            }
+            st.queued = { npagenum: npagenum, x: x, y: y, callback: callback };
+            return;
+        }
+        fxStartSnap(npagenum, x, y, callback);
+    };
+    function fxStartSnap(npagenum, x, y, callback) {
+        var st = foxview._fxSnapStats;
+        var id = ++st.curId;
+        st.busy = true;
+        foxview.snapinprogress = true;
+        st.t = performance.now();
+        st.stalledLogged = false;
+        st.cur = { page: npagenum, clientX: x, clientY: y, file: foxview.filename || null }; // request being processed (for snap.stalled)
+        var done = false;
+        fxRunSnap(npagenum, x, y, function (res) {
+            if (done) { return; }
+            done = true;
+            var ms = Math.round(performance.now() - st.t);
+            st.res++;
+            st.lastMs = ms;
+            if (ms > st.maxMs) { st.maxMs = ms; }
+            if (ms > 1000) { st.slow++; fxlog('snap.slow', { ms: ms, id: id, found: !!(res && res.found) }); }
+            if (id === st.curId) {
+                st.busy = false;
+                foxview.snapinprogress = false;
+            } else {
+                fxlog('snap.lateResult', { id: id, ms: ms });
+            }
+            try { callback(res); } catch (e) { fxlog('snap.callback.error', { error: e.message }); }
+            if (!st.busy && st.queued) {
+                var q = st.queued;
+                st.queued = null;
+                fxStartSnap(q.npagenum, q.x, q.y, q.callback);
+            }
+        });
+    }
+    // Watchdog: log Foxit calls that do not come back; release the snap queue after 5 s.
+    setInterval(function () {
+        var now = performance.now();
+        var st = foxview._fxSnapStats;
+        if (st.busy && now - st.t > 3000 && !st.stalledLogged) {
+            st.stalledLogged = true;
+            st.stalled++;
+            fxlog('snap.stalled', { ms: Math.round(now - st.t), id: st.curId, request: st.cur, lastSnap: foxview._fxSnapHistory.length ? foxview._fxSnapHistory[foxview._fxSnapHistory.length - 1].pdf : null, req: st.req, res: st.res, pendingRenders: Object.keys(foxview._fxRenderStats.pending).length });
+        }
+        if (st.busy && now - st.t > 5000) {
+            st.released++;
+            fxlog('snap.released', { ms: Math.round(now - st.t), id: st.curId });
+            st.busy = false;
+            foxview.snapinprogress = false;
+            st.curId++; // a late result from the stalled call no longer owns the queue
+            if (st.queued) { var q = st.queued; st.queued = null; fxStartSnap(q.npagenum, q.x, q.y, q.callback); }
+        }
+        var rs = foxview._fxRenderStats;
+        Object.keys(rs.pending).forEach(function (k) {
+            var p = rs.pending[k];
+            if (!p.logged && now - p.t > 3000) {
+                p.logged = true;
+                rs.stalled++;
+                fxlog('render.stalled', { id: k, ms: Math.round(now - p.t), page: p.page, scale: p.scale, kind: p.kind || 'getBitmapRect', megapixels: p.mpx, snapBusy: st.busy });
+            }
+        });
+    }, 1000);
+
+    function fxRunSnap(npagenum, x, y, callback) {
 
         var point = {x: x, y: y};
         //console.log("Input device coordinates:", point);
@@ -3927,12 +5539,6 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                     mode.push(IntersectionPoint);
 
 
-                    if (foxview.snapinprogress) {
-                        return; 
-                    }
-
-
-                    foxview.snapinprogress = true;
                     page.getSnappedPoint(pointrd, mode).then(function(fxsnapPoint) {
                         if (fxsnapPoint) {
                             //console.log("Found snap point in PDF coordinates:", fxsnapPoint);
@@ -3941,6 +5547,7 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                                 var pointarray = [fxsnapPoint.x, fxsnapPoint.y];
                                 var dvcpoint = page.getDevicePoint(pointarray, scale, rotation);
                                 var clientPoint = {x : dvcpoint[0], y : dvcpoint[1]};
+                                foxview.fxRecordSnap(actualPageIndex, fxsnapPoint, clientPoint, scale, rotation, { x: x, y: y });
                                 //console.log("Final client coordinates:", clientPoint);
                                 callback({ found: true, x: clientPoint.x, y: clientPoint.y, type: 1, scale: scale, pageIndex: actualPageIndex});
 
@@ -3951,12 +5558,10 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                         } else {
                             callback({found: false, x: x, y: y, type: 1, scale: scale,pageIndex: actualPageIndex});
                         }
-                        foxview.snapinprogress = false;
                     }).catch(function(reason) {
                         console.error("Snap point error:", reason);
                         callback({found: false, x: x, y: y, type: 1, scale: scale,pageIndex: actualPageIndex
                         });
-                        foxview.snapinprogress = false;
 
                     });
                 }).catch(function(error) {
@@ -3970,7 +5575,7 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         } else {
             callback({found: false});
         }
-    };     
+    }
 
 
     /*this.getSnapPointRotate = function(npagenum, x, y, nrot, callback){
@@ -4088,6 +5693,25 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
         if (pdfViewer) {
             pdfViewer.eventEmitter.on(ViewerEvents.renderPageSuccess, function (pageRender) {
 
+                fxlogState.renderCount++;
+                // Log the first 20 renders after an open, then every 25th, to keep the table readable.
+                if (fxlogState.renderCount <= 20 || fxlogState.renderCount % 25 == 0) {
+                    var fxpgindex = (pageRender && pageRender.page && pageRender.page.info) ? pageRender.page.info.index : 'n/a';
+                    var fxscale = 'n/a';
+                    try { fxscale = round(pageRender.getScale(), 4); } catch (e) {}
+                    fxlog('renderPageSuccess', {
+                        n: fxlogState.renderCount,
+                        page: fxpgindex,
+                        scale: fxscale,
+                        curpage: foxview.curpage,
+                        pagestatesLen: foxview.pagestates.length,
+                        createRxDoc: foxview.createRxDoc,
+                        likelyDroppedByRxCore: foxview.createRxDoc && !fxlogState.rxDocCreated
+                    });
+                }
+                if (fxlogState.renderCount == 1 && window.FOXIT_STARTUP_LOG && fxLogConsoleVerbose()) { // quiet console: auto layout dump only in verbose mode
+                    setTimeout(function () { foxitLayoutDump('1s after first renderPageSuccess'); }, 1000);
+                }
 
                 foxview.curpagerender = pageRender;
                 
@@ -4267,8 +5891,9 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
                 }
 
 
-                foxitpage.scrolldata.width = window.document.body.scrollWidth;
-                foxitpage.scrolldata.height = window.document.body.scrollHeight;
+                var fxRenderScrollSize = foxview.fxGetScrollSize();
+                foxitpage.scrolldata.width = fxRenderScrollSize.width;
+                foxitpage.scrolldata.height = fxRenderScrollSize.height;
 
                 if(foxview.fileOpen){
                     foxitpage.scrollComplete = foxview.pagestates[pgindex].scrollComplete;
@@ -4304,9 +5929,40 @@ var foxitViewer = function foxitViewer(zsdivid, divnum, libpath) {
 
                 //add RxCore method to use with page event handling for print here.
 
+                // Foxit 12: page-dimension gate closed (initial scale not applied yet) - hand over size/scale
+                // but keep the page rect back so RxCore's setPDFdim does not lock onto this layout.
+                if (!foxview.pageDimReady) {
+                    foxview.deferredPageHandoff[pgindex] = { foxitpage: foxitpage, pageRender: pageRender };
+                    foxitpage.pagepos = undefined;
+                    // First render = document is open; now it is safe to apply the initial scale.
+                    foxview.fxStartInitialZoom();
+                }
+
+                // Foxit 12 diagnostics: RxCore's setPDFdim takes the page offset only from the FIRST
+                // handoff that has a pagepos (pdfdiminitset). Log the first 10 handoffs to see what it got.
+                fxlogState.sizeHandoffs = (fxlogState.sizeHandoffs || 0) + 1;
+                if (fxlogState.sizeHandoffs <= 10) {
+                    var fxpp = foxitpage.pagepos;
+                    var fxvp = foxview.fxGetViewportSize();
+                    fxlog('setfoxitPageSize', {
+                        n: fxlogState.sizeHandoffs,
+                        page: pgindex,
+                        pgscale: round(pgscale, 4),
+                        foxviewScale: round(foxview.scale, 4),
+                        pdfW: round(pagewidth, 1), pdfH: round(pageheight, 1),
+                        rect: fxpp ? { l: Math.round(fxpp.left), t: Math.round(fxpp.top), w: Math.round(fxpp.width), h: Math.round(fxpp.height) } : null,
+                        view: { w: fxvp.width, h: fxvp.height },
+                        scroll: (function () { var s = foxview.fxGetScroll(); return { x: Math.round(s.x), y: Math.round(s.y) }; })(),
+                        fileOpen: foxview.fileOpen
+                    });
+                }
+
                 RxCore.setfoxitPageSize(foxitpage);
 
                 RxCore.foxitPageRenderEvt(pgindex);
+
+                // Foxit 12: after a render, make sure RxCore holds Foxit's actual page position.
+                foxview.fxRequestGeometrySync('render');
 
 
                 if (foxview.curpage == pgindex) {
