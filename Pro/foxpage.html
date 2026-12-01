@@ -14,10 +14,38 @@
 
             }
 
-            body {    
+            body {
                 margin: 0 !important;
                 padding: 0 !important;
 
+            }
+
+            /* Virtual-list viewer layout only (html.fx-vlist is set below when the loaded PDFViewCtrl uses it).
+               The classic layout scrolls the iframe window and must not get these rules.
+               Virtual-list layout: the viewer scrolls inside its own container,
+               so the container chain needs a definite height and the window itself must not scroll. */
+            html.fx-vlist, html.fx-vlist body {
+                height: 100%;
+                overflow: hidden;
+            }
+
+            html.fx-vlist #foxitdocs, html.fx-vlist #pdf-viewer {
+                height: 100%;
+            }
+
+            /* #pdf-viewer becomes Foxit's scroll host (fv__pdf-viewer: display inline-block; min-width 100%).
+               Without a fixed width it grows with the zoomed page instead of overflowing, so there is
+               no horizontal scroll range. Pin it to the iframe width. */
+            html.fx-vlist #foxitdocs {
+                width: 100%;
+                overflow: hidden;
+            }
+
+            html.fx-vlist #pdf-viewer {
+                display: block;
+                width: 100%;
+                max-width: 100%;
+                box-sizing: border-box;
             }
 
         </style>
@@ -32,6 +60,13 @@
         <!-- <script src="../vendors/foxit/web/examples/license-key.js"></script> -->
         <script src="https://rxview360.rasterex.com/assets/vendors/foxit/web/examples/license-key.js"></script>
         <script src="../vendors/foxit/web/lib/PDFViewCtrl.full.js"></script>
+        <script>
+            // Virtual-list viewer layout: enable the fx-vlist CSS above. Same test as foxview.fxVirtualList.
+            // No effect with the classic layout.
+            if (window.PDFViewCtrl && PDFViewCtrl.VIEW_MODE_NAMES) {
+                document.documentElement.classList.add('fx-vlist');
+            }
+        </script>
         <script src="../scripts/iframefoxit.js"></script>
         <script>
             function winload(){
@@ -40,4 +75,4 @@
             }
         </script>
     </body>
-</html>
+</html>
