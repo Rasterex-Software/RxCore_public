@@ -1,5 +1,28 @@
 Rasterex Web SDK Core release notes
 
+
+Pro version 37.8
+
+### Inventor assemblies (.iam) converted with the new Inventor filter are now shown with the correct up axis.
+### IFC models converted with the new IFC pipeline (publisher version 22.0.0.300 or later): hiding a floor or other node in the navigation tree now hides all of its elements. Elements made of several meshes are now handled as one element.
+### IFC navigation tree: nodes without geometry or ID (virtual elements, annotations, unnamed spaces) are no longer listed for models from the new IFC pipeline. Models from the older IFC pipeline are not affected.
+### 3D navigation: right mouse button pan now also works after walking through the model has brought the camera close to the rotation point.
+### Text boxes and callouts can be added continuously from the GUI: when RxCore.markupAddMulti is on, restart the text or callout tool when its text is finished (RxCore.GUI_TextInput with operation.save, or RxCore.GUI_MarkupUnselect for the new markup).
+
+
+
+Pro version 37.79
+
+### Area zoom for PDF files now zooms to the selected area. The zoom level was too high in some cases unless it reached the maximum zoom.
+### New pick measure methods: RxCore.createDimensionFromLine(onoff, type) creates a dimension from a picked line (CAD and PDF pages), RxCore.createAreaFromPath(onoff) creates an area measurement from a picked closed shape (CAD pages).
+### Scale and display unit are now separated. A scale ratio always assumes the base unit, millimeter for metric and inch for imperial. The display unit only changes how values are shown.
+### New scale helper methods RxCore.getScaleRatio, RxCore.unitToBase and RxCore.setElementScaleFromPage.
+### The exact scale value from calibration is kept when the scale is saved, avoiding scaling drift.
+### Corrected the metric nautical mile factor (1852 m).
+### Diagnostic output removed.
+### Make sure to use the latest iframefoxit.js with this version of RxCore.
+
+
 Pro version 37.78
 
 ### New handling for pdf documents that has no continous page scroll.

@@ -20,9 +20,9 @@
 
             }
 
-            /* Virtual-list viewer layout only (html.fx-vlist is set below when the loaded PDFViewCtrl uses it).
-               The classic layout scrolls the iframe window and must not get these rules.
-               Virtual-list layout: the viewer scrolls inside its own container,
+            /* Foxit 12 only (html.fx-vlist is set below when the loaded PDFViewCtrl is v11.1+/12).
+               Foxit 10 scrolls the iframe window and must not get these rules.
+               Foxit 12: the viewer scrolls inside its own container (virtual list layout),
                so the container chain needs a definite height and the window itself must not scroll. */
             html.fx-vlist, html.fx-vlist body {
                 height: 100%;
@@ -61,8 +61,8 @@
         <script src="https://rxview360.rasterex.com/assets/vendors/foxit/web/examples/license-key.js"></script>
         <script src="../vendors/foxit/web/lib/PDFViewCtrl.full.js"></script>
         <script>
-            // Virtual-list viewer layout: enable the fx-vlist CSS above. Same test as foxview.fxVirtualList.
-            // No effect with the classic layout.
+            // Foxit 12 (v11.1+) virtual-list layout: enable the fx-vlist CSS above. Same test as foxview.fxVirtualList.
+            // No effect with Foxit 10.
             if (window.PDFViewCtrl && PDFViewCtrl.VIEW_MODE_NAMES) {
                 document.documentElement.classList.add('fx-vlist');
             }
@@ -75,4 +75,4 @@
             }
         </script>
     </body>
-</html>
+</html>
