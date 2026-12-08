@@ -1,6 +1,37 @@
 Rasterex Web SDK Core release notes
 
 
+Pro version 37.82
+
+### iPad and mobile devices: large CAD drawings
+- Fixed the browser crashing on iPad when zooming in on large CAD drawings. The vector bitmap is now reallocated only when its size changes, it is released when it is not in use, and the area limit for mobile devices is lowered to 8 MP.
+- Faster zoom and pan in the middle zoom range on mobile devices. CAD pages are now drawn as a set of tiles, and only the tiles in view are rendered and kept. Panning moves the rendered tiles instead of redrawing the drawing, and direct drawing is only used at high zoom levels. Not used for compare or print.
+- New iPadOS detection: Safari on iPad reports itself as a desktop Mac and was not recognized as a mobile device.
+
+### Touch fixes
+- Pinch zoom on PDF and CAD pages now zooms around the point between the two fingers, whichever finger is placed first.
+- 3D: pinch zoom now zooms toward the point between the fingers, and moving two fingers pans the model. One-finger rotate and three-finger pan are unchanged.
+- Bird's eye view: dragging the view rectangle now works on touch devices.
+
+### Diagnostics (optional, off by default)
+- On-screen diagnostics overlay for troubleshooting rendering on mobile devices: device detection, render mode, memory use and draw time.
+- Switch on with ?rxdiag=1 on the viewer URL, or for mobile devices with diagnosticsMobile : true in rxconfig.js. ?rxdiag=0 switches it off again.
+- Optional reporting to a diagnostics receiver: set diagnosticsURL in rxconfig.js. Without it the diagnostics only show the overlay.
+
+
+Pro version 37.81
+
+### IFC: support for the new IFC content creation (RxCacheProc 22.0.0.311+) with backward compatibility for existing IFC content. The type is detected automatically per document from data.xml (Filter RxFilterIFC_ODA = new) and the GLB generator. Existing (legacy) IFC content is rendered and handled exactly as before.
+- New methods RXCore.setIFCPipeline('auto' | 'legacy' | 'new') and RXCore.getIFCPipeline() to override the detection if needed.
+- New IFC content: correct up-axis, colors (fixes models rendering black), lighting and model tree (navigator) handling.
+### 3D thumbnails: for 3D documents where the server only created a placeholder thumbnail (IFC, Revit), the viewer now renders the opening view and uploads it to the cache folder, so the thumbnail matches the view in the viewer. Shown in the Pages panel right away.
+- Requires RxCSISAPI build 310 or later and a new rxconfig.js entry: var CacheThumbnailPut = baseURLBin + "RxCSISAPI.dll?CacheThumbnailPut"; and CacheThumbnailPut : CacheThumbnailPut in the returned object. Adjust the path to your own server setup. Without the entry nothing is uploaded.
+- New method RXCore.setCacheThumbnailUpload(onoff, width) to switch it off or change the width (default 400 px).
+- Fixed outdated (cached) thumbnails showing after the thumbnail was updated on the server.
+### Inventor: assemblies from the new Inventor filter (RxFilterInventor) are now shown upright.
+### Text and Callout: new Continuous Mode toggle next to Text/Callout. When on, the tool restarts after each text box or callout is completed.
+
+
 Pro version 37.8
 
 ### Inventor assemblies (.iam) converted with the new Inventor filter are now shown with the correct up axis.
