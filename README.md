@@ -1,6 +1,56 @@
 Rasterex Web SDK Core release notes
 
 
+Basic version 38.31
+
+### Legacy (non-module) pdf.js is no longer supported. RxCore now only uses the ES module build of pdf.js (4.5.136), set with RxCore.setPDFLib(). RxCore.legacyPDFJS() and the PDFLib / PDFWorker entries in rxconfig.js have been removed.
+### The Basic folder now includes the three.js and pdf.js loader files. See Basic/MODULES.md for how the viewer loads three.js (r151) and pdf.js as ES modules.
+### The pdf.js 4.5.136 and three.js r151 library files are available from the Basic viewer repository https://github.com/Rasterex-Software/Rasterex-Web-Viewer-main-pdfjs: pdf.js in src/assets/vendors/pdfjs (build and web/cmaps), three.js and the loader files in src/assets/scripts.
+### PDF links: hyperlinks and internal links in PDF files are now supported. The cursor changes when it is over a link, and a click goes to the link destination (page and position) or opens the URL in a new tab (http, https and mailto). Links use the same hyperlink structure and callbacks as CAD files (RxCore.GUI_HyperlinkHover, RxCore.GUI_Hyperlink). Use RxCore.autoHyperlink(false) to handle the click in the GUI instead.
+### PDF bookmarks: the bookmark panel is now available for PDF files. RxCore.getPDFBookmarks() sends the bookmarks to RxCore.GUI_PDFBookmarks in the same structure as the Foxit version, and RxCore.navigateBookmark(bookmark) goes to the bookmark destination.
+### Lower memory use for PDF files. The old fixed number of page objects has been replaced by a rotating canvas assignment, so the state of every page is now kept.
+### New PDF snapping. Snap points are now taken directly from the PDF drawing data and support endpoint, midpoint and intersection snapping, including curves and rotated pages. Lines on hidden PDF layers are ignored. The snap data is built when snapping is switched on and released when it is switched off.
+### Faster panning of CAD drawings with hatches. Hatches are hidden while panning and drawn again when the pan ends. This also applies when dragging the view in the bird's eye panel.
+### Bird's eye view: fixed positioning by touch in the 3D floor plan panel.
+### Dimension measurement: the preview is now shown for vertical lines too.
+### Copying text to the clipboard requires https.
+### Removed the debug method RxCore.drawPoints and debug output to the console.
+
+### rxconfig.js changes for pdf.js
+The pdf.js section of rxconfig.js must be updated with this version. Only the ES module entries are used.
+
+Remove these lines (legacy pdf.js, no longer used):
+
+```javascript
+    var PDFLib = baseURL + "assets/vendors/pdfjs/build/pdf.js";
+    var PDFWorker = baseURL + "assets/vendors/pdfjs/build/pdf.worker.js";
+
+    // and in the returned object
+        PDFLib : PDFLib,
+        PDFWorker : PDFWorker,
+```
+
+Keep or add these lines:
+
+```javascript
+    /* PDFJS references*/
+    var PDFcmap = baseURL + "assets/vendors/pdfjs/web/cmaps/";
+
+    var PDFLibmodule = baseURLWeb + "assets/vendors/pdfjs/build/pdf.mjs";
+    var PDFWorkermodule = baseURLWeb + "assets/vendors/pdfjs/build/pdf.worker.mjs";
+    /* PDFJS references*/
+
+    // and in the returned object
+        PDFcmap : PDFcmap,
+        PDFLibmodule : PDFLibmodule,
+        PDFWorkermodule : PDFWorkermodule,
+```
+
+- PDFWorkermodule is the pdf.js worker. It is set by pdfjs-loader.mjs. If the path is wrong, PDF files will not open.
+- PDFcmap is the folder with the pdf.js character maps. If the path is wrong, text in PDF files that rely on external character maps (for example CJK fonts) is shown incorrectly.
+- PDFLibmodule is kept for reference only. pdfjs-loader.mjs imports pdf.js with a path relative to its own location.
+- Adjust the paths to the folder the viewer is deployed to on your server. rxconfig.js is plain JavaScript, so if a variable is declared twice the last declaration is used. Comment out any localhost lines used for development before deploying.
+
 Pro version 37.82
 
 ### iPad and mobile devices: large CAD drawings
