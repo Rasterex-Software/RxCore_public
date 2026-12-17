@@ -1,5 +1,18 @@
 Rasterex Web SDK Core release notes
 
+Pro version 37.84
+
+
+### Fixed CAD lines stored as single-line arrays not being drawn (for example, drawing borders and title block frames).
+### Fixed annotations created with fixed scale turned off: line width was almost invisible on CAD drawings, both while drawing and after creation, and the callout frame was oversized when zoomed in.
+
+
+Basic version 38.32
+
+### Fixed CAD lines stored as single-line arrays not being drawn (for example, drawing borders and title block frames).
+### Fixed annotations created with fixed scale turned off: line width was almost invisible on CAD drawings, both while drawing and after creation, and the callout frame was oversized when zoomed in.
+
+
 
 Basic version 38.31
 
@@ -15,6 +28,7 @@ Basic version 38.31
 ### Dimension measurement: the preview is now shown for vertical lines too.
 ### Copying text to the clipboard requires https.
 ### Removed the debug method RxCore.drawPoints and debug output to the console.
+
 
 ### rxconfig.js changes for pdf.js
 The pdf.js section of rxconfig.js must be updated with this version. Only the ES module entries are used.
